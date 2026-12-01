@@ -1,0 +1,3104 @@
+---
+title: "Weather Effects on Running Dynamics: An FTDA Study"
+author: "Tram Anh Hoang | MA in Data Science in Economics, University of Milan"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    code_folding: hide
+    number_sections: false
+    theme: flatly
+    highlight: tango
+    css: v4_theme.css
+---
+
+
+> **First version, kept for reference. Its main conclusion is withdrawn: temperature and place cannot be separated in this data.** See the README and `check_heat.py`.
+
+## 1 Introduction
+
+This notebook examines how weather, especially temperature, influences running dynamics using a rigorous FDA/TDA workflow with sensitivity and validation checks.
+
+**Core deliverables from this notebook:**
+
+1. Method-comparison tables for smoothing and registration diagnostics.
+2. Functional model comparison with uncertainty-based effect summaries.
+3. TDA comparison across complex/filter settings with stability checks.
+4. Integrated evidence table that directly supports report writing.
+
+
+**Research question**
+
+RQ1: Do weather conditions, particularly temperature, influence the functional dynamics of running performance (heart rate and pace/speed)?
+
+More specifically:
+1. Does temperature affect heart-rate trajectories systematically across normalized run time?
+2. Are these effects robust to smoothing choices, outlier handling, and model specification?
+3. Can TDA provide complementary geometric insights into temperature-related differences in running dynamics?
+
+
+**Aims**
+
+1. Apply FDA to heart-rate, pace/speed, and efficiency trajectories.
+2. Apply TDA to state-space/delay-embedding representations of run dynamics.
+3. Validate each method choice case-by-case with quantitative and visual checks.
+
+**Mathematical setup used throughout**
+
+For each run \(i\), time is normalized to \(t \in [0,1]\). The observed streams are treated as noisy samples of latent smooth functions:
+
+\[
+y^{(h)}_{ij} = h_i(t_{ij}) + \varepsilon^{(h)}_{ij}, \qquad
+y^{(x)}_{ij} = x_i(t_{ij}) + \varepsilon^{(x)}_{ij}.
+\]
+
+Efficiency is defined as
+\[
+e_i(t) = \frac{x_i(t)}{h_i(t)}, \quad h_i(t) > 0.
+\]
+
+All functional operations use \(L^2[0,1]\), with
+\[
+\langle f,g \rangle = \int_0^1 f(t)g(t)\,dt, \qquad
+\|f\|_2^2 = \langle f,f \rangle.
+\]
+
+Notation used above:
+- \(i\): run index (\(i=1,\dots,n\)).
+- \(j\): measurement index within run \(i\).
+- \(t_{ij}\): normalized time of sample \(j\) in run \(i\), with \(t \in [0,1]\).
+- \(y^{(h)}_{ij}, y^{(x)}_{ij}\): observed heart-rate and speed values.
+- \(h_i(t), x_i(t)\): latent smooth HR and speed curves for run \(i\).
+- \(\varepsilon^{(h)}_{ij}, \varepsilon^{(x)}_{ij}\): measurement noise terms.
+- \(e_i(t)\): efficiency curve (\(\text{speed}/\text{HR}\)).
+- \(L^2[0,1]\): space of square-integrable functions on \([0,1]\).
+- \(\langle f,g\rangle\): functional inner product; \(\|f\|_2\): functional magnitude.
+
+## 2 Data Overview
+
+Each run `i` is mapped to normalized time `t in [0,1]` and represented by:
+
+- `h_i(t)`: heart-rate curve.
+- `x_i(t)`: speed curve.
+- `e_i(t) = x_i(t) / h_i(t)`: efficiency curve.
+
+Functional analysis is conducted in `L2[0,1]` with inner product:
+`<f,g> = integral_0^1 f(t)g(t)dt`.
+
+Derivatives are checked during smoothing validation because physiological interpretation depends on rate-of-change behavior.
+
+
+```{r}
+# Set up
+required_pkgs <- c(
+  "tidyverse", "lubridate", "janitor", "skimr",
+  "fda", "TDA", "GGally", "knitr"
+)
+
+missing_pkgs <- setdiff(required_pkgs, rownames(installed.packages()))
+if (length(missing_pkgs) > 0) {
+  stop("Missing required packages: ", paste(missing_pkgs, collapse = ", "))
+}
+
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(lubridate)
+  library(janitor)
+  library(skimr)
+  library(fda)
+  library(TDA)
+  library(GGally)
+  library(knitr)
+})
+
+options(scipen = 999)
+set.seed(42)
+
+fmt_num <- function(x, digits = 3) {
+  ifelse(is.na(x), "NA", formatC(x, digits = digits, format = "f"))
+}
+
+safe_scale <- function(x) as.numeric(scale(x))
+
+# Consistent semantic mapping: cold -> blue, warm -> amber, hot -> red.
+temp_bin_palette <- c(
+  "Low" = "#2C7FB8",
+  "Mid" = "#FDAE61",
+  "High" = "#D73027"
+)
+
+temp_bin_intro_palette <- c(
+  "Low temp" = "#2C7FB8",
+  "Mid temp" = "#FDAE61",
+  "High temp" = "#D73027"
+)
+
+# Helper for extracting a coefficient standard-error fd from fRegress.stderr output.
+extract_stderr_fd <- function(stderr_obj, term_name = "temp", term_index = 2) {
+  bl <- stderr_obj$betastderrlist
+  if (is.null(bl)) return(NULL)
+  if (!is.null(names(bl)) && term_name %in% names(bl)) return(bl[[term_name]])
+  if (length(bl) >= term_index) return(bl[[term_index]])
+  NULL
+}
+
+extract_dim <- function(diag_obj, dim_keep = 1) {
+  if (is.null(diag_obj) || is.null(diag_obj$diagram)) return(NULL)
+  d <- diag_obj$diagram
+  d <- d[d[, 1] == dim_keep, , drop = FALSE]
+  d <- d[is.finite(d[, 2]) & is.finite(d[, 3]), , drop = FALSE]
+  if (nrow(d) == 0) return(NULL)
+  d
+}
+```
+
+### 2.1  Data cleaning and key consistency checks
+
+```{r read-data}
+activities_raw <- readr::read_csv("../data/my_strava_running_activities_2024_2025.csv") %>% clean_names()
+weather_raw <- readr::read_csv("../data/my_strava_running_weather_2024_2025.csv") %>% clean_names()
+streams_raw <- readr::read_csv("../data/my_strava_running_activity_streams_2024_2025.csv") %>% clean_names()
+
+```
+
+I first inspect schema, data types, and sample rows to confirm the structure of each source table.
+
+```{r preview-data}
+
+# Inspect structure of the three source tables
+glimpse(activities_raw)
+glimpse(weather_raw)
+glimpse(streams_raw)
+
+# Report row counts
+tibble::tibble(
+  activities_rows = nrow(activities_raw),
+  weather_rows    = nrow(weather_raw),
+  streams_rows    = nrow(streams_raw)
+) %>%
+  kable(caption = "Row counts for activities, weather and streams tables")
+
+# Basic distributional overview
+skimr::skim(activities_raw)
+skimr::skim(weather_raw)
+skimr::skim(streams_raw)
+```
+The dataset contains 148 runs. In `activities`, distance ranges from about 0.83 to 21.39 km and moving time from 324 to 9524 seconds, with no missing values in these core fields. `average_heartrate` has low missingness (~1.35%), and `heartrate_bpm` missingness in `streams` is also low (~0.40%). In `weather`, temperature ranges from -5.7C to 36.2C with no missing values, providing strong variability for weather-effect modeling.
+
+#### 2.1 Activities
+
+```{r activities-inspect}
+activities_raw %>%
+  dplyr::select(id, start_date, distance, moving_time, elapsed_time, average_speed, average_heartrate, max_heartrate, sport_type, type) %>%
+  summary()
+
+activities_raw %>% count(sport_type, sort = TRUE)
+```
+There is only one run type in this sample. I then create the derived variables used throughout the analysis:
+
+- `duration_sec`: total elapsed time in seconds.
+- `distance_km`: distance in kilometers.
+- `pace_min_per_km`: key performance metric, computed as minutes per km.
+- Calendar variables (`date`, `year`, `month`) to capture temporal patterns.
+
+```{r activities-clean}
+activities_clean <- activities_raw %>%
+  mutate(
+    id = as.character(id),
+    start_date = ymd_hms(start_date, tz = "UTC"),
+    duration_sec = coalesce(elapsed_time, moving_time),
+    distance_km = distance / 1000,
+    pace_min_per_km = (duration_sec / 60) / distance_km,
+    date              = as_date(start_date),
+    year              = year(date),
+    month             = month(date, label = TRUE, abbr = TRUE),
+    weekday           = wday(date, label = TRUE, abbr = TRUE)
+  )
+
+activities_clean %>%
+  dplyr::select(id, name, date, distance_km, duration_sec, pace_min_per_km,
+         average_heartrate, max_heartrate) %>% 
+  head()
+```
+This preview confirms the derived training variables are in place and on interpretable scales before quality checks.
+
+
+```{r activities-missing-outliers}
+activities_clean %>%
+  dplyr::select(duration_sec, distance_km, pace_min_per_km, average_heartrate, max_heartrate) %>%
+  skimr::skim()
+```
+Here I focus on missingness and extreme quantiles, because these fields can distort smoothing and functional regression if left unchecked.
+
+```{r location-fix-from-timezone-2}
+# Fill missing location fields from timezone (e.g., "Europe/Warsaw", "Asia/Ho_Chi_Minh")
+location_na_before <- sum(is.na(activities_clean$location_city) | trimws(activities_clean$location_city) == "")
+
+activities_clean <- activities_clean %>%
+  mutate(
+    location_city = na_if(trimws(location_city), ""),
+    timezone_key = stringr::str_extract(timezone, "[A-Za-z_]+/[A-Za-z_]+$"),
+    tz_region = stringr::str_extract(timezone_key, "^[^/]+"),
+    tz_city = timezone_key %>%
+      stringr::str_extract("[^/]+$") %>%
+      stringr::str_replace_all("_", " "),
+    location_city = coalesce(location_city, tz_city),
+    location_country = coalesce(location_country, tz_region)
+  )
+
+location_na_after <- sum(is.na(activities_clean$location_city) | trimws(activities_clean$location_city) == "")
+
+tibble::tibble(
+  location_city_na_before = location_na_before,
+  location_city_na_after = location_na_after
+)
+```
+
+Missing city labels are backfilled from timezone to keep location-based EDA readable. These imputed labels are proxies and should be interpreted as broad location tags only.
+
+
+I then plot distance, duration, and pace distributions to understand the training profile and identify very short or very long sessions. This supports the filtering thresholds used later to remove low-information runs.
+
+```{r activities-distributions}
+# Distance in km
+ggplot(activities_clean, aes(x = distance_km)) +
+  geom_histogram(bins = 30, color = "white") +
+  labs(title = "Run Distance Distribution",
+       x = "Distance (km)", y = "Count")
+
+# Duration in seconds
+ggplot(activities_clean, aes(x = duration_sec)) +
+  geom_histogram(bins = 30, color = "white") +
+  labs(title = "Run Duration Distribution",
+       x = "Duration (seconds)", y = "Count")
+
+# Pace in min/km
+ggplot(activities_clean, aes(x = pace_min_per_km)) +
+  geom_histogram(bins = 30, color = "white") +
+  labs(title = "Run Pace Distribution",
+       x = "Pace (min/km)", y = "Count")
+```
+
+
+Most runs are in the short-to-moderate training range, with median distance around `r round(median(activities_clean$distance_km, na.rm = TRUE), 2)` km and median duration around `r round(median(activities_clean$duration_sec, na.rm = TRUE) / 60, 1)` minutes. Heart-rate values are physiologically plausible for aerobic training (average HR roughly `r round(min(activities_clean$average_heartrate, na.rm = TRUE), 1)`-`r round(max(activities_clean$average_heartrate, na.rm = TRUE), 1)` bpm), so these observations are retained for modeling.
+
+
+```{r}
+duration_quantiles <- quantile(activities_clean$duration_sec,
+                               probs = c(0.1, 0.25, 0.5, 0.75, 0.9),
+                               na.rm = TRUE)
+
+distance_quantiles <- quantile(activities_clean$distance_km,
+                               probs = c(0.1, 0.25, 0.5, 0.75, 0.9),
+                               na.rm = TRUE)
+
+duration_quantiles
+distance_quantiles
+```
+To set objective thresholds for very short or low-information runs, I compute duration and distance percentiles. These values are used in the filtering design.
+
+#### 2.2 Weather
+
+I parse weather timestamps and verify one weather row per activity ID, confirming the expected one-to-one activity-weather mapping.
+
+```{r weather-inspect-clean}
+weather_clean <- weather_raw %>%
+  mutate(
+    activity_id = as.character(activity_id),
+    activity_start_date_utc = if (inherits(activity_start_date_utc, "POSIXt")) {
+      activity_start_date_utc
+    } else {
+      ymd_hms(activity_start_date_utc, tz = "UTC")
+    },
+    weather_time_utc = if (inherits(weather_time_utc, "POSIXt")) {
+      weather_time_utc
+    } else {
+      ymd_hms(weather_time_utc, tz = "UTC")
+    }
+  )
+
+weather_raw %>% 
+  count(activity_id) %>% 
+  summarize(
+    n_activities  = n(),
+    min_rows_per_id = min(n),
+    max_rows_per_id = max(n)
+  )
+
+```
+I summarize key weather variables (temperature, humidity, wind speed, precipitation) to profile environmental conditions across runs. This gives context for later model interpretation.
+
+```{r weather-missing-dist}
+weather_clean %>%
+  dplyr::select(activity_id, temperature_2m_c, relative_humidity_2m_pct, wind_speed_10m_kmh, precipitation_mm) %>%
+  skimr::skim()
+
+weather_clean %>%
+  pivot_longer(
+    cols = c(temperature_2m_c, relative_humidity_2m_pct, wind_speed_10m_kmh, precipitation_mm),
+    names_to = "variable", values_to = "value"
+  ) %>%
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 30, fill = "#238B45", color = "white") +
+  facet_wrap(~ variable, scales = "free_x") +
+  labs(title = "Weather Variable Distributions", x = NULL, y = "Count")
+
+weather_clean %>%
+  count(activity_id) %>%
+  summarise(n_ids = n(), n_multi = sum(n > 1), max_rows_per_id = max(n))
+```
+I also check the time gap between activity start and weather timestamp to confirm that weather is measured at, or very close to, run start.
+
+```{r}
+weather_clean <- weather_clean %>% 
+  mutate(
+    diff_minutes = as.numeric(difftime(weather_time_utc,
+                                       activity_start_date_utc,
+                                       units = "mins"))
+  )
+
+weather_clean %>% 
+  summarize(
+    min_diff_min = min(diff_minutes, na.rm = TRUE),
+    max_diff_min = max(diff_minutes, na.rm = TRUE)
+  )
+```
+The gaps are small (typically within +/-30 to 60 minutes), which is acceptable given hourly weather granularity and the goal of approximating start conditions.
+
+Temperature, humidity, and wind are treated as main environmental predictors because they vary across sessions and are physiologically linked to effort and thermoregulation.
+
+#### 2.3 Streams
+
+```{r streams-inspect-clean}
+streams_clean <- streams_raw %>%
+  mutate(
+    activity_id = as.character(activity_id),
+    time_sec = as.numeric(time_sec),
+    distance_m = as.numeric(distance_m),
+    heartrate_bpm = as.numeric(heartrate_bpm),
+    speed_mps = as.numeric(speed_mps)
+  )
+
+streams_clean %>%
+  dplyr::select(activity_id, point_index, time_sec, distance_m, heartrate_bpm, speed_mps, pace_sec_per_km) %>%
+  summary()
+```
+
+After cleaning, activities, weather, and streams are structurally consistent, with realistic ranges and low missingness in core HR and temperature fields. This makes the merged dataset reliable for both scalar and functional analysis, so I proceed to quality filtering before FDA/TDA modeling.
+
+
+### 2.4 Quality filtering setup
+
+
+```{r hr-quality}
+hr_summary <- streams_clean %>%
+  group_by(activity_id) %>%
+  summarise(
+    n_points = n(),
+    n_na_hr = sum(is.na(heartrate_bpm)),
+    hr_missing = n_na_hr / n_points,
+    duration_stream_sec = max(time_sec, na.rm = TRUE),
+    distance_stream_m = max(distance_m, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+hr_summary %>%
+  summarise(
+    runs = n(),
+    mean_hr_missing = mean(hr_missing, na.rm = TRUE),
+    median_hr_missing = median(hr_missing, na.rm = TRUE),
+    p95_hr_missing = quantile(hr_missing, 0.95, na.rm = TRUE)
+)
+```
+
+Most runs have near-zero HR missingness, with only a few high-gap sessions. This supports HR-based analysis with a conservative filter.
+
+```{r low-info-runs}
+run_quality <- activities_clean %>%
+  dplyr::select(
+    id,
+    duration_sec,
+    distance_m = distance,
+    distance_km,
+    pace_min_per_km,
+    average_heartrate,
+    max_heartrate
+  ) %>%
+  left_join(hr_summary %>% dplyr::select(activity_id, hr_missing), by = c("id" = "activity_id"))
+
+pct_table <- tibble(
+  metric = c("duration_sec", "distance_m"),
+  p10 = c(quantile(run_quality$duration_sec, 0.10, na.rm = TRUE), quantile(run_quality$distance_m, 0.10, na.rm = TRUE)),
+  p25 = c(quantile(run_quality$duration_sec, 0.25, na.rm = TRUE), quantile(run_quality$distance_m, 0.25, na.rm = TRUE)),
+  median = c(median(run_quality$duration_sec, na.rm = TRUE), median(run_quality$distance_m, na.rm = TRUE))
+)
+pct_table
+```
+
+Using these quantiles with the distance/duration histograms, the lower tail is small but meaningful. Thresholds around `900s` and `2000m` remove low-information runs while preserving most observations. I avoid percentile-based final cutoffs because they shift as new data arrive, reducing reproducibility across study periods.
+
+I then quantify retained runs under each scenario. This clarifies the quality-versus-sample-size trade-off and shows whether stricter rules remove meaningful signal.
+
+```{r filter-scenarios}
+scenarios <- tibble::tribble(
+  ~scenario, ~min_duration_sec, ~min_distance_m, ~max_hr_missing,
+  "S1", 600, 1500, 0.20,
+  "S2", 900, 2000, 0.10,
+  "S3", 1200, 3000, 0.05
+)
+
+n_total <- nrow(run_quality)
+
+scenario_results <- scenarios %>%
+  rowwise() %>%
+  mutate(
+    n_kept = sum(
+      run_quality$duration_sec >= min_duration_sec &
+        run_quality$distance_m >= min_distance_m &
+        run_quality$hr_missing <= max_hr_missing,
+      na.rm = TRUE
+    ),
+    pct_kept = 100 * n_kept / n_total
+  ) %>%
+  ungroup()
+
+scenario_results
+```
+`n_kept` and `pct_kept` directly quantify the quality-versus-sample-size trade-off for each rule set.
+
+```{r filter-scenarios-visual}
+scenario_results %>%
+  mutate(scenario = factor(scenario, levels = c("S1", "S2", "S3"))) %>%
+  ggplot(aes(scenario, pct_kept, fill = scenario)) +
+  geom_col(width = 0.65, show.legend = FALSE) +
+  geom_text(aes(label = paste0(round(pct_kept, 1), "%")), vjust = -0.35, size = 3, check_overlap = TRUE) +
+  labs(
+    title = "Quality vs Retained Sample Size",
+    x = NULL,
+    y = "Runs retained (%)"
+  ) +
+  theme_minimal(base_size = 11)
+```
+Scenario summaries show that stricter duration, distance, and HR-missingness thresholds reduce retention in a predictable way. `S2` removes low-information sessions while preserving most runs, so I use it as the main cohort and keep `S1` and `S3` for sensitivity checks.
+
+### 2.5 Cohort construction
+
+
+```{r build-recommended-cohort}
+# Cohort construction
+runs_with_quality <- run_quality %>%
+  left_join(weather_clean, by = c("id" = "activity_id"))
+
+runs_recommended <- runs_with_quality %>%
+  filter(
+    duration_sec >= 900,
+    distance_m >= 2000,
+    hr_missing <= 0.10
+  )
+
+runs_recommended %>%
+  summarise(
+    n_runs = n(),
+    median_distance_km = median(distance_km, na.rm = TRUE),
+    median_duration_min = median(duration_sec, na.rm = TRUE) / 60,
+    median_temp = median(temperature_2m_c, na.rm = TRUE),
+    median_hr_missing = median(hr_missing, na.rm = TRUE)
+  )
+```
+The recommended cohort applies fixed `S2` thresholds and still spans meaningful distance, duration, and temperature ranges with low HR missingness. This cohort therefore becomes the common base for scalar EDA, FDA preprocessing, and TDA experiments.
+
+### 2.6 Scalar EDA
+This section completes scalar EDA before constructing functional data objects.
+
+```{r intro-eda-scalar-summary}
+mean_hr_col <- c("average_heartrate", "average_heartrate_bpm", "avg_heart_rate")
+mean_hr_col <- mean_hr_col[mean_hr_col %in% names(runs_recommended)][1]
+
+max_hr_col <- c("max_heartrate", "max_heartrate_bpm", "max_heart_rate")
+max_hr_col <- max_hr_col[max_hr_col %in% names(runs_recommended)][1]
+
+scalar_eda <- runs_recommended %>%
+  transmute(
+    id,
+    distance_km,
+    duration_min = duration_sec / 60,
+    mean_pace = pace_min_per_km,
+    mean_hr = if (!is.na(mean_hr_col)) .data[[mean_hr_col]] else NA_real_,
+    max_hr = if (!is.na(max_hr_col)) .data[[max_hr_col]] else NA_real_,
+    avg_temp = temperature_2m_c
+  )
+
+scalar_eda_summary <- scalar_eda %>%
+  summarise(
+    n_runs = n(),
+    across(
+      c(distance_km, duration_min, mean_pace, mean_hr, max_hr, avg_temp),
+      list(mean = ~ mean(.x, na.rm = TRUE), sd = ~ sd(.x, na.rm = TRUE)),
+      .names = "{.col}_{.fn}"
+    )
+  )
+
+safe_lm_stats <- function(df, y, x) {
+  dat <- df %>% dplyr::select(y = all_of(y), x = all_of(x)) %>% tidyr::drop_na()
+  if (nrow(dat) < 15) {
+    return(tibble::tibble(metric = y, slope = NA_real_, p_value = NA_real_, r2 = NA_real_, n = nrow(dat)))
+  }
+  fit <- lm(y ~ x, data = dat)
+  tibble::tibble(
+    metric = y,
+    slope = coef(fit)[["x"]],
+    p_value = summary(fit)$coefficients["x", "Pr(>|t|)"],
+    r2 = summary(fit)$r.squared,
+    n = nrow(dat)
+  )
+}
+
+scalar_temp_signal_tbl <- dplyr::bind_rows(
+  safe_lm_stats(scalar_eda, "mean_hr", "avg_temp"),
+  safe_lm_stats(scalar_eda, "mean_pace", "avg_temp")
+)
+
+scalar_eda_summary
+```
+Run-level summaries show about 130 runs with meaningful variation in distance, duration, heart rate, and temperature, providing a solid base for functional analysis.
+
+```{r intro-eda-histograms}
+scalar_eda %>%
+  dplyr::select(distance_km, duration_min, mean_pace, mean_hr, max_hr, avg_temp) %>%
+  pivot_longer(cols = everything(), names_to = "metric", values_to = "value") %>%
+  drop_na(value) %>%
+  ggplot(aes(value)) +
+  geom_histogram(bins = 25, fill = "#457B9D", color = "white", alpha = 0.9) +
+  facet_wrap(~ metric, scales = "free", ncol = 3) +
+  labs(
+    title = "Run-Level Scalar Distributions",
+    x = NULL, y = "Count"
+  ) +
+  theme_minimal(base_size = 12)
+```
+Distance, duration, heart-rate, and pace distributions show no severe skew or strong multimodality, so standard smoothing and regression assumptions appear reasonable.
+
+```{r intro-eda-scatter-temp}
+scalar_eda %>%
+  dplyr::select(avg_temp, mean_hr, mean_pace) %>%
+  pivot_longer(cols = c(mean_hr, mean_pace), names_to = "metric", values_to = "value") %>%
+  drop_na(avg_temp, value) %>%
+  ggplot(aes(avg_temp, value)) +
+  geom_point(alpha = 0.7, size = 1.8, color = "#1D3557") +
+  geom_smooth(method = "lm", se = FALSE, color = "#E76F51", linewidth = 0.9) +
+  facet_wrap(~ metric, scales = "free_y") +
+  labs(
+    title = "Scalar Metrics vs Temperature",
+    subtitle = "Linear trend on run-level summaries",
+    x = "Average temperature (C)", y = NULL
+  ) +
+  theme_minimal(base_size = 12)
+```
+Mean heart rate increases with temperature, while mean pace shows a weaker tendency to slow in hotter sessions. This motivates a functional analysis of within-run dynamics.
+
+### 2.7 Normalized trajectories for all recommended runs
+
+```{r intro-eda-raw-trajectories}
+# Temperature bins on the recommended cohort
+
+# Bin runs by temperature
+temp_breaks_intro <- unique(quantile(
+  runs_recommended$temperature_2m_c,
+  probs = c(0, 1/3, 2/3, 1),
+  na.rm = TRUE
+))
+
+if (length(temp_breaks_intro) < 4) {
+  temp_breaks_intro <- seq(
+    min(runs_recommended$temperature_2m_c, na.rm = TRUE) - 1e-6,
+    max(runs_recommended$temperature_2m_c, na.rm = TRUE) + 1e-6,
+    length.out = 4
+  )
+}
+# Make sure IDs and names match exactly
+temp_groups_intro <- runs_recommended %>%
+  transmute(activity_id = id,
+            temp_bin_intro = cut(
+              temperature_2m_c,
+              breaks = temp_breaks_intro,
+              include.lowest = TRUE,
+              labels = c("Low temp", "Mid temp", "High temp")
+            ))
+
+streams_intro_eda <- streams_clean %>%
+  inner_join(temp_groups_intro, by = "activity_id") %>%
+  arrange(activity_id, time_sec) %>%
+  group_by(activity_id, temp_bin_intro) %>%
+  mutate(
+    t_norm = if (max(time_sec, na.rm = TRUE) > 0) {
+      time_sec / max(time_sec, na.rm = TRUE)
+    } else {
+      NA_real_
+    },
+    pace_min_per_km = ifelse(speed_mps > 0, 1000 / (60 * speed_mps), NA_real_)
+  ) %>%
+  ungroup()
+
+tibble::tibble(
+  n_runs       = dplyr::n_distinct(streams_intro_eda$activity_id),
+  n_stream_rows = nrow(streams_intro_eda)
+)
+```
+I now examine intra-run shape variation across temperature bins.
+
+```{r intro-eda-raw-hr-plot}
+streams_intro_eda %>%
+  drop_na(t_norm, heartrate_bpm, temp_bin_intro) %>%
+  ggplot(aes(t_norm, heartrate_bpm,
+             group = activity_id,
+             colour = temp_bin_intro)) +
+  geom_line(alpha = 0.20, linewidth = 0.32) +
+  scale_color_manual(
+    values = temp_bin_intro_palette,
+    breaks = c("Low temp", "Mid temp", "High temp"),
+    drop = FALSE
+  ) +
+  facet_wrap(~ temp_bin_intro, scales = "free_y") +
+  labs(
+    title    = "Raw HR Trajectories",
+    subtitle = "Time-normalized runs by temperature bin",
+    x        = "Normalised time",
+    y        = "Heart rate (bpm)",
+    colour   = "Temperature bin"
+  ) +
+  guides(colour = guide_legend(override.aes = list(alpha = 1, linewidth = 1.1))) +
+  theme_minimal(base_size = 11)
+```
+I first assess vertical shifts (overall HR level) and then within-bin spread. If heat load matters, hotter bins should concentrate at higher HR levels.
+
+
+```{r intro-eda-raw-pace-plot}
+streams_intro_eda %>%
+  drop_na(t_norm, pace_min_per_km, temp_bin_intro) %>%
+  filter(pace_min_per_km <= 15) %>%  # trim extreme GPS spikes for display
+  ggplot(aes(t_norm, pace_min_per_km, group = activity_id, color = temp_bin_intro)) +
+  geom_line(alpha = 0.22, linewidth = 0.30) +
+  scale_color_manual(
+    values = temp_bin_intro_palette,
+    breaks = c("Low temp", "Mid temp", "High temp"),
+    drop = FALSE
+  ) +
+  facet_wrap(~ temp_bin_intro, scales = "free_y") +
+  labs(
+    title = "Raw Pace Trajectories (Trimmed for Display)",
+    subtitle = "Extreme GPS spikes removed for readability",
+    x = "Normalised time", y = "Pace (min/km)", color = "Temperature bin"
+  ) +
+  guides(color = guide_legend(override.aes = list(alpha = 1, linewidth = 1.1))) +
+  theme_minimal(base_size = 11)
+```
+After trimming extreme GPS artefacts, pace trajectories fall in realistic ranges and show coherent patterns over normalized time.
+
+
+```{r intro-eda-acf}
+acf_run_id <- streams_intro_eda %>%
+  group_by(activity_id) %>%
+  summarise(n_hr = sum(is.finite(heartrate_bpm)), .groups = "drop") %>%
+  filter(n_hr >= 80) %>%
+  arrange(desc(n_hr)) %>%
+  slice(1) %>%
+  pull(activity_id)
+
+acf_tbl <- if (length(acf_run_id) == 0) {
+  tibble::tibble(lag = numeric(0), acf = numeric(0))
+} else {
+  hr_series <- streams_intro_eda %>%
+    filter(activity_id == acf_run_id, is.finite(heartrate_bpm)) %>%
+    arrange(time_sec) %>%
+    pull(heartrate_bpm)
+  acf_obj <- acf(scale(hr_series), lag.max = 30, plot = FALSE)
+  tibble::tibble(
+    lag = as.numeric(acf_obj$lag),
+    acf = as.numeric(acf_obj$acf)
+  )
+}
+
+acf_diag <- tibble::tibble(
+  acf_run_id = ifelse(length(acf_run_id) == 0, NA_character_, acf_run_id),
+  acf_lag1 = ifelse(any(acf_tbl$lag == 1), acf_tbl$acf[acf_tbl$lag == 1][1], NA_real_),
+  acf_lag5 = ifelse(any(acf_tbl$lag == 5), acf_tbl$acf[acf_tbl$lag == 5][1], NA_real_)
+)
+
+acf_diag
+```
+In `acf_diag`, lag-1 and lag-5 values near 1 indicate strong short-range dependence, which supports smooth functional representation.
+
+```{r intro-eda-acf-plot}
+if (nrow(acf_tbl) > 0) {
+  ggplot(acf_tbl, aes(lag, acf)) +
+    geom_hline(yintercept = 0, linetype = 2, color = "gray45") +
+    geom_col(fill = "#2A9D8F", alpha = 0.9) +
+    labs(
+      title = "Within-Run HR Autocorrelation (Example Run)",
+      subtitle = paste0("Representative run: ", acf_diag$acf_run_id[[1]]),
+      x = "Lag", y = "ACF"
+    ) +
+    theme_minimal(base_size = 12)
+}
+```
+A representative run shows very strong within-run HR autocorrelation (ACF near 1 even at lag 5), reinforcing a functional view rather than an independent-point view.
+
+Scalar summaries and trajectory plots already show higher HR levels in hotter sessions, and strong within-run autocorrelation confirms dense temporal dependence. Together, these patterns support representing each run as a smooth function on normalized time before FDA preprocessing.
+
+## 3. Functional Data Preprocessing 
+This section follows the structure:
+1. Represent each run on a common domain/grid.
+2. Smooth with a basis and roughness penalty.
+3. Evaluate optional registration and keep it only if it improves phase alignment without distorting shape.
+
+**Mathematical representation and smoothing**
+
+For each run \(i\), curve \(y_i(t)\) is represented in a B-spline basis \(\{\phi_k\}_{k=1}^K\):
+\[
+\hat y_i(t) = \sum_{k=1}^K c_{ik}\phi_k(t).
+\]
+
+Coefficients are estimated by penalized least squares:
+\[
+\hat{\mathbf c}_i
+=
+\arg\min_{\mathbf c_i}
+\left\{
+\sum_{j=1}^{m_i}
+\left(y_{ij} - \sum_{k=1}^K c_{ik}\phi_k(t_{ij})\right)^2
++
+\lambda
+\int_0^1
+\left(D^m \sum_{k=1}^K c_{ik}\phi_k(t)\right)^2 dt
+\right\},
+\]
+with \(m=2\) in this notebook (second-derivative roughness penalty).
+
+where
+- \(K\): number of B-spline basis functions.
+- \(\phi_k(t)\): basis function \(k\); \(c_{ik}\): coefficient of basis \(k\) for run \(i\).
+- \(m_i\): number of observed points in run \(i\).
+- First term in the objective: fit to observed data \(y_{ij}\).
+- Second term in the objective: smoothness penalty (penalizes curve roughness).
+- \(\lambda\): smoothing strength (larger \(\lambda\) gives smoother curves).
+- \(D^m\): \(m\)-th derivative operator; here \(m=2\) (curvature penalty).
+
+### 3.1 Time normalization and resampling
+
+```{r fda-cohort}
+# FDA cohort and normalised time
+runs_ids_fda <- runs_recommended %>% pull(id)
+
+streams_fda <- streams_clean %>%
+  filter(activity_id %in% runs_ids_fda) %>%
+  arrange(activity_id, time_sec) %>%
+  group_by(activity_id) %>%
+  mutate(
+    t_norm = if (max(time_sec, na.rm = TRUE) > 0) {
+      time_sec / max(time_sec, na.rm = TRUE)
+    } else {
+      NA_real_
+    }
+  ) %>%
+  ungroup()
+
+runs_fda_meta <- streams_fda %>%
+  group_by(activity_id) %>%
+  summarise(
+    n_points           = n(),
+    hr_missing         = mean(is.na(heartrate_bpm)),
+    speed_missing      = mean(is.na(speed_mps)),
+    duration_stream_sec = max(time_sec, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+runs_fda_keep <- runs_fda_meta %>%
+  filter(
+    n_points          >= 80,
+    hr_missing        <= 0.15,
+    speed_missing     <= 0.10,
+    duration_stream_sec >= 600
+  ) %>%
+  pull(activity_id)
+
+streams_fda_final <- streams_fda %>%
+  filter(activity_id %in% runs_fda_keep)
+```
+This cohort step enforces minimum information density per run; only sessions with sufficient points and acceptable missingness are retained for stable interpolation.
+
+
+```{r fda-interp}
+# Interpolation to common grid
+grid <- seq(0, 1, length.out = 101)
+
+interpolate_matrix <- function(df, id_col, t_col, y_col, grid) {
+  interp_tbl <- df %>%
+    group_by(.data[[id_col]]) %>%
+    arrange(.data[[t_col]]) %>%
+    summarise(
+      y_interp = list({
+        x  <- .data[[t_col]]
+        y  <- .data[[y_col]]
+        ok <- is.finite(x) & is.finite(y)
+        if (sum(ok) < 8) {
+          rep(NA_real_, length(grid))
+        } else {
+          approx(x = x[ok], y = y[ok], xout = grid, rule = 2)$y
+        }
+      }),
+      .groups = "drop"
+    )
+  mat <- do.call(cbind, interp_tbl$y_interp)
+  list(ids = interp_tbl[[id_col]], mat = mat)
+}
+
+hr_interp    <- interpolate_matrix(streams_fda_final, "activity_id", "t_norm", "heartrate_bpm", grid)
+speed_interp <- interpolate_matrix(streams_fda_final, "activity_id", "t_norm", "speed_mps",      grid)
+
+valid_ids <- intersect(
+  hr_interp$ids[apply(hr_interp$mat,    2, function(z) all(is.finite(z)))],
+  speed_interp$ids[apply(speed_interp$mat, 2, function(z) all(is.finite(z)))]
+)
+
+hr_ids    <- valid_ids
+hr_mat    <- hr_interp$mat[, match(valid_ids, hr_interp$ids),   drop = FALSE]
+speed_mat <- speed_interp$mat[, match(valid_ids, speed_interp$ids), drop = FALSE]
+
+meta_fda <- runs_recommended %>%
+  filter(id %in% hr_ids) %>%
+  arrange(match(id, hr_ids)) %>%
+  transmute(
+    id,
+    temperature_2m_c,
+    relative_humidity_2m_pct,
+    wind_speed_10m_kmh,
+    distance_km,
+    duration_sec
+  )
+```
+The interpolation output is the core FDA input: complete HR/speed matrices on a shared grid, aligned to metadata through `hr_ids`.
+
+
+```{r fda-summary-funnel}
+#  FDA retention summary and funnel
+
+sec2_1_summary <- tibble::tibble(
+  n_runs_partA      = nrow(runs_recommended),
+  n_runs_functional = length(hr_ids),
+  retention         = length(hr_ids) / nrow(runs_recommended),
+  grid_n            = length(grid),
+  median_points     = median(runs_fda_meta$n_points, na.rm = TRUE)
+)
+
+sec2_1_summary
+
+tibble::tibble(
+  stage  = factor(c("Scalar cohort", "FDA-ready cohort"),
+                  levels = c("Scalar cohort", "FDA-ready cohort")),
+  n_runs = c(sec2_1_summary$n_runs_partA, sec2_1_summary$n_runs_functional)
+) %>%
+  ggplot(aes(stage, n_runs, fill = stage)) +
+  geom_col(width = 0.65, show.legend = FALSE) +
+  geom_text(aes(label = n_runs), vjust = -0.35, size = 4, check_overlap = TRUE) +
+  labs(
+    title    = "Cohort Funnel into FDA",
+    subtitle = paste0("Retention = ", fmt_num(sec2_1_summary$retention, 3)),
+    x        = NULL,
+    y        = "Number of runs"
+  ) +
+  theme_minimal(base_size = 12)
+
+```
+Interpolation yields complete HR/speed matrices on a shared 101-point grid for all retained runs, and FDA retention remains high. The functional sample therefore still reflects the scalar cohort, so basis and smoothing can be tuned without sacrificing representativeness.
+
+### 3.2 B-spline basis and GCV
+
+Basis selection follows a case-specific logic:
+
+- Runs are non-periodic (start/stop sessions), so B-spline is used as the primary basis.
+- Cubic order (`norder = 4`) is retained to support smooth first/second derivative interpretation.
+- Basis sensitivity is handled through lambda diagnostics and neighborhood checks in this version.
+
+#### 3.2.1 Basis definition and GCV smoothing
+
+```{r}
+
+t_grid <- grid
+n_runs <- ncol(hr_mat)
+
+# Cubic B-spline basis on [0,1]
+nbasis   <- 21
+norder   <- 4
+basis_fd <- create.bspline.basis(rangeval = c(0, 1), nbasis = nbasis, norder = norder)
+
+Lfd_obj     <- 2
+# Use a wide log10(lambda) range so minima are not forced to boundary points.
+lambda_grid <- 10^seq(-10, 1, length.out = 28)
+
+compute_gcv <- function(y_mat, basis, lambda, Lfd) {
+  fd_par    <- fdPar(basis, Lfdobj = Lfd, lambda = lambda)
+  smooth_res <- smooth.basis(argvals = t_grid, y = y_mat, fdParobj = fd_par)
+  tibble(
+    lambda = lambda,
+    gcv    = mean(smooth_res$gcv, na.rm = TRUE)
+  )
+}
+
+gcv_hr <- map_dfr(lambda_grid, ~ compute_gcv(hr_mat,    basis_fd, .x, Lfd_obj)) %>%
+  mutate(variable = "HR")
+gcv_sp <- map_dfr(lambda_grid, ~ compute_gcv(speed_mat, basis_fd, .x, Lfd_obj)) %>%
+  mutate(variable = "Speed")
+
+lambda_hr <- gcv_hr$lambda[which.min(gcv_hr$gcv)]
+lambda_sp <- gcv_sp$lambda[which.min(gcv_sp$gcv)]
+
+gcv_opt_tbl <- tibble::tibble(
+  variable = c("HR", "Speed"),
+  lambda_opt = c(lambda_hr, lambda_sp),
+  log10_lambda_opt = log10(c(lambda_hr, lambda_sp)),
+  min_on_grid_boundary = c(
+    which.min(gcv_hr$gcv) %in% c(1, nrow(gcv_hr)),
+    which.min(gcv_sp$gcv) %in% c(1, nrow(gcv_sp))
+  )
+)
+
+gcv_opt_tbl
+
+gcv_tbl <- bind_rows(gcv_hr, gcv_sp)
+
+# Plot 1: raw GCV with free y-scale so low-magnitude curves remain visible.
+gcv_tbl %>%
+  ggplot(aes(x = log10(lambda), y = gcv)) +
+  geom_line(color = "#1f78b4", linewidth = 0.8) +
+  geom_point(color = "#1f78b4", size = 1.7) +
+  facet_wrap(~ variable, scales = "free_y") +
+  labs(
+    title  = "GCV Curves for B-Spline Smoothing (Free y-scale)",
+    x      = "log10(lambda)",
+    y      = "Mean GCV"
+  ) +
+  theme_minimal(base_size = 12)
+
+# Plot 2: normalized profile to compare shape across variables.
+gcv_tbl %>%
+  group_by(variable) %>%
+  mutate(gcv_rel = gcv / min(gcv, na.rm = TRUE) - 1) %>%
+  ungroup() %>%
+  ggplot(aes(x = log10(lambda), y = gcv_rel, colour = variable)) +
+  geom_line(linewidth = 0.85) +
+  geom_point(size = 1.8) +
+  labs(
+    title  = "Relative GCV Increase vs Variable-specific Minimum",
+    x      = "log10(lambda)",
+    y      = "(GCV / min GCV) - 1",
+    colour = NULL
+  ) +
+  theme_minimal(base_size = 12)
+```
+On the extended grid, both minima are interior rather than boundary points, so the selected penalties are not artifacts of a too-narrow search interval.
+
+Following this evidence, I keep variable-specific penalties: `lambda_hr_final = lambda_hr` and `lambda_sp_final = lambda_sp`. This keeps HR and speed smoothing aligned with their own noise levels while preserving the same B-spline basis and penalty order.
+
+#### 3.2.2 Lambda visual check
+
+```{r}
+# Evaluate smoothed HR and speed on grid
+
+lambda_hr_final <- lambda_hr
+lambda_sp_final <- lambda_sp
+
+fdPar_hr   <- fdPar(basis_fd, Lfdobj = Lfd_obj, lambda = lambda_hr_final)
+fdPar_sp   <- fdPar(basis_fd, Lfdobj = Lfd_obj, lambda = lambda_sp_final)
+
+smooth_hr  <- smooth.basis(t_grid, hr_mat,    fdPar_hr)
+smooth_sp  <- smooth.basis(t_grid, speed_mat, fdPar_sp)
+
+hr_fd    <- smooth_hr$fd
+speed_fd <- smooth_sp$fd
+
+tibble::tibble(
+  variable = c("HR", "Speed"),
+  lambda_final = c(lambda_hr_final, lambda_sp_final)
+)
+
+# Evaluate on grid
+hr_smooth    <- eval.fd(t_grid, hr_fd)      # rows: grid, cols: runs
+speed_smooth <- eval.fd(t_grid, speed_fd)
+
+# Convert speed to pace for plotting
+pace_smooth <- 1000 / (60 * pmax(speed_smooth, 0.5))  # 0.5 m/s ≈ 33 min/km
+# Efficiency on the same grid: e(t) = speed(t) / HR(t)
+eff_smooth <- speed_smooth / pmax(hr_smooth, 1e-6)
+```
+
+```{r}
+#Functional means and variability
+
+summarise_curves <- function(curve_mat) {
+  tibble(
+    t         = t_grid,
+    mean      = rowMeans(curve_mat, na.rm = TRUE),
+    q10       = apply(curve_mat, 1, quantile, probs = 0.10, na.rm = TRUE),
+    q90       = apply(curve_mat, 1, quantile, probs = 0.90, na.rm = TRUE)
+  )
+}
+
+hr_summary   <- summarise_curves(hr_smooth)
+pace_summary <- summarise_curves(pace_smooth)
+eff_summary  <- summarise_curves(eff_smooth)
+```
+
+```{r}
+#Smoothed HR mean and band
+
+plot_hr_band <- hr_summary %>%
+  ggplot(aes(t, mean)) +
+  geom_ribbon(aes(ymin = q10, ymax = q90),
+              fill = "#F1B6DA", alpha = 0.4) +
+  geom_line(colour = "#B2182B", linewidth = 1) +
+  labs(
+    title    = "Smoothed Heart-Rate Trajectories",
+    subtitle = "Mean curve with pointwise 10-90% band",
+    x        = "Normalised time",
+    y        = "Heart rate (bpm)"
+  ) +
+  theme_minimal(base_size = 12)
+
+plot_hr_band
+
+ggsave(
+  filename = "../report_latex/figures/smoothed_hr_mean_band.png",
+  plot = plot_hr_band,
+  width = 6.8,
+  height = 4.4,
+  dpi = 300
+)
+```
+The smoothed HR profile shows a fast early rise, a mid-run plateau, and a mild late decline. The 10-90% band remains wide, especially in the middle segment, indicating substantial between-run variation in cardiovascular load even after time normalization.
+
+```{r}
+# Pace quantiles are computed directly from pace_smooth to preserve percentile order.
+stopifnot(all(pace_summary$q10 <= pace_summary$q90))
+
+
+plot_pace_band <- pace_summary %>%
+  ggplot(aes(t, mean)) +
+  geom_ribbon(aes(ymin = q10, ymax = q90),
+              fill = "#B2DF8A", alpha = 0.4) +
+  geom_line(colour = "#1B7837", linewidth = 1) +
+  labs(
+    title    = "Smoothed Pace Trajectories",
+    subtitle = "Mean curve with pointwise 10-90% band",
+    x        = "Normalised time",
+    y        = "Pace (min/km)"
+  ) +
+  theme_minimal(base_size = 12)
+
+plot_pace_band
+
+ggsave(
+  filename = "../report_latex/figures/smoothed_pace_mean_band.png",
+  plot = plot_pace_band,
+  width = 6.8,
+  height = 4.4,
+  dpi = 300
+)
+```
+The smoothed pace mean starts relatively fast, stabilizes mid-run, and slows in the final third. The 10-90% band widens over time, suggesting pacing strategies diverge more in later segments.
+
+```{r}
+plot_eff_band <- eff_summary %>%
+  ggplot(aes(t, mean)) +
+  geom_ribbon(aes(ymin = q10, ymax = q90),
+              fill = "#9ECAE1", alpha = 0.4) +
+  geom_line(colour = "#08519C", linewidth = 1) +
+  labs(
+    title    = "Smoothed Efficiency Trajectories",
+    subtitle = "Mean e(t) curve with pointwise 10-90% band",
+    x        = "Normalised time",
+    y        = "Efficiency (speed / HR)"
+  ) +
+  theme_minimal(base_size = 12)
+
+plot_eff_band
+
+ggsave(
+  filename = "../report_latex/figures/smoothed_efficiency_mean_band.png",
+  plot = plot_eff_band,
+  width = 6.8,
+  height = 4.4,
+  dpi = 300
+)
+```
+The smoothed efficiency curve is comparatively stable over time, with a modest late decline. Its uncertainty band remains tighter in absolute scale than HR and pace.
+
+#### 3.3.3 Lambda neighborhood diagnostics
+
+To assess sensitivity to the smoothing penalty, I compare fitted HR curves and first derivatives for lambda values one order of magnitude above and below the selected value. The fits are almost indistinguishable, and derivative differences are minor near sharp transitions, indicating local stability for both levels and slopes.
+
+```{r sec2_3-lambda-neighborhood}
+create_basis_obj <- function(type, nbasis, norder = 4) {
+  if (type == "fourier") {
+    create.fourier.basis(rangeval = c(0, 1), nbasis = nbasis)
+  } else {
+    create.bspline.basis(rangeval = c(0, 1), nbasis = nbasis, norder = norder)
+  }
+}
+
+smooth_matrix_fd <- function(y_matrix, grid, basis_type, nbasis, norder, lambda, penalty_order = 2) {
+  basis_obj <- create_basis_obj(basis_type, nbasis, norder)
+  fd_par <- fdPar(basis_obj, Lfdobj = penalty_order, lambda = lambda)
+  sm <- smooth.basis(argvals = grid, y = y_matrix, fdParobj = fd_par)
+  tibble::tibble(
+    fd_obj = list(sm$fd),
+    y2cMap = list(sm$y2cMap)
+  )
+}
+
+basis_star_name <- "B-spline"
+basis_star_type <- "bspline"
+nbasis_star <- nbasis
+norder_star <- norder
+penalty_star <- Lfd_obj
+lambda_star <- lambda_hr_final
+
+if (!exists("hr_ids") || length(hr_ids) != ncol(hr_mat)) {
+  hr_ids <- colnames(hr_mat)
+  if (is.null(hr_ids)) {
+    hr_ids <- as.character(seq_len(ncol(hr_mat)))
+  }
+}
+
+lambda_neighbors <- sort(unique(c(lambda_star / 10, lambda_star, lambda_star * 10)))
+
+sample_curve_idx <- unique(round(seq(1, ncol(hr_mat), length.out = min(3, ncol(hr_mat)))))
+sample_curve_ids <- hr_ids[sample_curve_idx]
+viz_id <- sample_curve_ids[[1]]
+viz_col <- which(hr_ids == viz_id)
+
+neighbor_long <- purrr::map_dfr(lambda_neighbors, function(lam) {
+  fit <- smooth_matrix_fd(hr_mat, grid, basis_star_type, nbasis_star, norder_star, lam, penalty_star)
+  fd_obj <- fit$fd_obj[[1]]
+  y_smooth <- eval.fd(grid, fd_obj)[, viz_col]
+  d1 <- eval.fd(grid, fd_obj, Lfdobj = 1)[, viz_col]
+
+  tibble::tibble(
+    t_norm = grid,
+    hr_smooth = y_smooth,
+    dhr_dt = d1,
+    lambda = lam
+  )
+})
+
+raw_viz <- tibble::tibble(
+  t_norm = grid,
+  hr_raw = hr_mat[, viz_col]
+)
+
+neighbor_long %>%
+  ggplot(aes(t_norm, hr_smooth, color = factor(signif(lambda, 2)))) +
+  geom_line(linewidth = 0.9) +
+  geom_point(data = raw_viz, aes(t_norm, hr_raw), inherit.aes = FALSE, alpha = 0.25, size = 0.9) +
+  labs(
+    title = paste0("Lambda Neighborhood Check (Run ", viz_id, ")"),
+    subtitle = "Line: smoothed HR(t); points: interpolated values",
+    x = "Normalized time",
+    y = "Heart rate (bpm)",
+    color = "lambda"
+  ) +
+  theme_minimal(base_size = 12)
+```
+Interpretation rule: if the three lambda curves remain visually close, the smoothing choice is locally stable rather than fragile.
+
+```{r sec2_3-derivative-plot}
+neighbor_long %>%
+  ggplot(aes(t_norm, dhr_dt, color = factor(signif(lambda, 2)))) +
+  geom_line(linewidth = 0.9) +
+  labs(
+    title = "Derivative Stability Across lambda Neighborhood",
+    x = "Normalized time",
+    y = "dHR/dt",
+    color = "lambda"
+  ) +
+  theme_minimal(base_size = 12)
+```
+GCV curves and lambda-neighborhood diagnostics support a stable HR smoothing neighborhood around `lambda_hr_final`, while speed uses its own GCV-based `lambda_sp_final`. I proceed with these two final penalties to registration diagnostics.
+
+
+### 3.3 Diagnosing and selecting registration
+
+Registration models phase variability by monotone warping maps \(w_i:[0,1]\to[0,1]\), with \(w_i(0)=0, w_i(1)=1\), so the registered curve is
+\[
+y_i^{\text{reg}}(t) = y_i\{w_i(t)\}.
+\]
+
+Here phase alignment quality is summarized by HR-peak timing dispersion:
+\[
+SD_{\text{peak}} = \operatorname{sd}\left(\arg\max_t h_i(t)\right), \qquad
+\Delta_{\text{phase}} = 1 - \frac{SD_{\text{method}}}{SD_{\text{none}}}.
+\]
+
+The admissibility rule implemented below is:
+\[
+\text{admissible} =
+\big(\text{method}=\text{none}\big)
+\quad \text{or} \quad
+\big(\Delta_{\text{phase}} \ge 0.10,\ \rho_{\text{vs none}}\ge 0.97,\ \text{speed mapped}\big).
+\]
+
+Notation used in registration:
+- \(w_i(t)\): monotone warping map for run \(i\) (time realignment function).
+- \(y_i^{\text{reg}}(t)\): registered curve after time warping.
+- \(\arg\max_t h_i(t)\): time at which HR reaches its peak for run \(i\).
+- \(SD_{\text{method}}\): peak-time SD under a candidate registration method.
+- \(SD_{\text{none}}\): peak-time SD with no registration (baseline).
+- \(\Delta_{\text{phase}}\): fractional phase-variation reduction versus baseline.
+- \(\rho_{\text{vs none}}\): mean correlation between registered and unregistered curves.
+- `speed mapped`: indicator that the same warping is also applied to speed curves.
+
+I compare unregistered, peak-shift, landmark, and continuous registration, then map the same warping to speed to keep phase handling consistent across variables. For each method, I track peak-time dispersion, correlation versus unregistered curves, and whether speed mapping succeeds. A method is admissible if it keeps the unregistered baseline or achieves at least 10% phase reduction with correlation >= 0.97 and valid speed mapping. Among admissible options, I select the lowest `sd_peak_time` (tie-break by higher correlation); otherwise, I fall back to `"none"`.
+
+```{r sec2_4-registration-experiment}
+hr_fit_star <- smooth_matrix_fd(hr_mat, grid, basis_star_type, nbasis_star, norder_star, lambda_star, penalty_star)
+speed_fit_star <- smooth_matrix_fd(speed_mat, grid, basis_star_type, nbasis_star, norder_star, lambda_sp_final, penalty_star)
+
+hr_fd_unreg <- hr_fit_star$fd_obj[[1]]
+speed_fd_unreg <- speed_fit_star$fd_obj[[1]]
+
+hr_smooth_unreg <- eval.fd(grid, hr_fd_unreg)
+speed_smooth_unreg <- eval.fd(grid, speed_fd_unreg)
+
+peak_times <- function(mat, grid) {
+  apply(mat, 2, function(z) grid[which.max(z)])
+}
+
+phase_metric <- function(mat, grid) {
+  pk <- peak_times(mat, grid)
+  tibble::tibble(
+    sd_peak_time = sd(pk, na.rm = TRUE),
+    iqr_peak_time = IQR(pk, na.rm = TRUE),
+    median_peak = median(pk, na.rm = TRUE)
+  )
+}
+
+shift_curves <- function(mat, grid, shifts) {
+  out <- matrix(NA_real_, nrow = nrow(mat), ncol = ncol(mat))
+  for (j in seq_len(ncol(mat))) {
+    out[, j] <- approx(x = grid + shifts[j], y = mat[, j], xout = grid, rule = 2)$y
+  }
+  out
+}
+
+# none
+hr_none <- hr_smooth_unreg
+
+# shift registration using peak alignment
+pk_none <- peak_times(hr_none, grid)
+target_peak <- median(pk_none, na.rm = TRUE)
+peak_shifts <- pk_none - target_peak
+hr_shift <- shift_curves(hr_none, grid, peak_shifts)
+speed_shift <- shift_curves(speed_smooth_unreg, grid, peak_shifts)
+
+# landmark registration
+ximarks <- matrix(pk_none, nrow = 1)
+x0marks <- matrix(target_peak, nrow = 1, ncol = length(pk_none))
+landmark_obj <- tryCatch(
+  landmarkreg(unregfd = hr_fd_unreg, ximarks = ximarks, x0marks = x0marks, ylambda = 1e-6),
+  error = function(e) NULL
+)
+hr_landmark <- if (!is.null(landmark_obj)) eval.fd(grid, landmark_obj$regfd) else NULL
+speed_landmark <- NULL
+if (!is.null(landmark_obj) && !is.null(landmark_obj$warpfd)) {
+  warp_land <- eval.fd(grid, landmark_obj$warpfd)
+  speed_landmark <- matrix(NA_real_, nrow = nrow(speed_smooth_unreg), ncol = ncol(speed_smooth_unreg))
+  for (j in seq_len(ncol(speed_smooth_unreg))) {
+    speed_landmark[, j] <- approx(x = grid, y = speed_smooth_unreg[, j], xout = warp_land[, j], rule = 2)$y
+  }
+}
+
+# continuous registration (course-standard register.fd)
+cont_reg_obj <- tryCatch({
+  wbasis <- create.bspline.basis(rangeval = c(0, 1), nbasis = 7, norder = 4)
+  Wfd0 <- fd(matrix(0, nrow = wbasis$nbasis, ncol = ncol(hr_smooth_unreg)), wbasis)
+  WfdParobj <- fdPar(Wfd0, Lfdobj = 2, lambda = 1e-2)
+  register.fd(
+    y0fd = mean.fd(hr_fd_unreg),
+    yfd = hr_fd_unreg,
+    WfdParobj = WfdParobj,
+    conv = 1e-4,
+    iterlim = 7,
+    dbglev = 0
+  )
+}, error = function(e) NULL)
+
+hr_continuous <- if (!is.null(cont_reg_obj)) eval.fd(grid, cont_reg_obj$regfd) else NULL
+speed_continuous <- NULL
+if (!is.null(cont_reg_obj) && !is.null(cont_reg_obj$warpfd)) {
+  warp_cont <- eval.fd(grid, cont_reg_obj$warpfd)
+  speed_continuous <- matrix(NA_real_, nrow = nrow(speed_smooth_unreg), ncol = ncol(speed_smooth_unreg))
+  for (j in seq_len(ncol(speed_smooth_unreg))) {
+    speed_continuous[, j] <- approx(x = grid, y = speed_smooth_unreg[, j], xout = warp_cont[, j], rule = 2)$y
+  }
+}
+
+mean_curve_corr <- function(ref_mat, candidate_mat) {
+  if (is.null(candidate_mat)) return(NA_real_)
+  cors <- vapply(seq_len(ncol(ref_mat)), function(j) {
+    suppressWarnings(cor(ref_mat[, j], candidate_mat[, j], use = "complete.obs"))
+  }, numeric(1))
+  mean(cors, na.rm = TRUE)
+}
+
+reg_tbl <- dplyr::bind_rows(
+  phase_metric(hr_none, grid) %>% mutate(method = "none"),
+  phase_metric(hr_shift, grid) %>% mutate(method = "peak-shift"),
+  if (!is.null(hr_landmark)) phase_metric(hr_landmark, grid) %>% mutate(method = "landmark") else NULL,
+  if (!is.null(hr_continuous)) phase_metric(hr_continuous, grid) %>% mutate(method = "continuous") else NULL
+) %>%
+  mutate(
+    mean_corr_vs_none = dplyr::case_when(
+      method == "none" ~ 1,
+      method == "peak-shift" ~ mean_curve_corr(hr_none, hr_shift),
+      method == "landmark" ~ mean_curve_corr(hr_none, hr_landmark),
+      method == "continuous" ~ mean_curve_corr(hr_none, hr_continuous),
+      TRUE ~ NA_real_
+    ),
+    speed_mapped = dplyr::case_when(
+      method == "none" ~ TRUE,
+      method == "peak-shift" ~ TRUE,
+      method == "landmark" ~ !is.null(speed_landmark),
+      method == "continuous" ~ !is.null(speed_continuous),
+      TRUE ~ FALSE
+    )
+  ) %>%
+  arrange(sd_peak_time)
+
+reg_tbl
+```
+`reg_tbl` summarizes registration candidates: lower `sd_peak_time` indicates better phase alignment, while `mean_corr_vs_none` checks shape preservation relative to the unregistered baseline.
+
+```{r sec2_4-registration-plot}
+reg_tbl %>%
+  ggplot(aes(reorder(method, sd_peak_time), sd_peak_time, fill = method)) +
+  geom_col(width = 0.65, show.legend = FALSE) +
+  geom_text(aes(label = fmt_num(sd_peak_time, 4)), vjust = -0.35, size = 3.6, check_overlap = TRUE) +
+  labs(
+    title = "Registration Methods: Peak-Time Dispersion",
+    x = "Method",
+    y = "SD of peak time"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+Lower `SD of peak time` indicates stronger alignment, and `mean_corr_vs_none` guards against over-warping.
+
+```{r sec2_4-registration-decision}
+sd_none <- reg_tbl$sd_peak_time[reg_tbl$method == "none"][1]
+reg_decision_tbl <- reg_tbl %>%
+  mutate(
+    reduction_vs_none = 1 - sd_peak_time / sd_none,
+    admissible = method == "none" |
+      (speed_mapped & reduction_vs_none >= 0.10 & mean_corr_vs_none >= 0.97)
+  )
+
+registration_choice <- reg_decision_tbl %>%
+  filter(admissible) %>%
+  arrange(sd_peak_time, desc(mean_corr_vs_none)) %>%
+  slice(1) %>%
+  pull(method)
+
+if (length(registration_choice) == 0 || is.na(registration_choice)) {
+  registration_choice <- "none"
+}
+
+hr_method_map <- list(
+  "none" = hr_none,
+  "peak-shift" = hr_shift,
+  "landmark" = hr_landmark,
+  "continuous" = hr_continuous
+)
+speed_method_map <- list(
+  "none" = speed_smooth_unreg,
+  "peak-shift" = speed_shift,
+  "landmark" = speed_landmark,
+  "continuous" = speed_continuous
+)
+
+hr_reg_mat <- hr_method_map[[registration_choice]]
+speed_reg_mat <- speed_method_map[[registration_choice]]
+
+if (is.null(hr_reg_mat) || is.null(speed_reg_mat)) {
+  registration_choice <- "none"
+  hr_reg_mat <- hr_none
+  speed_reg_mat <- speed_smooth_unreg
+}
+
+invisible(reg_decision_tbl)
+```
+I retain only admissible methods (phase reduction with limited distortion), then select the best by peak-time dispersion.
+
+```{r sec2_4-registration-choice}
+tibble::tibble(registration_choice = registration_choice)
+```
+This single choice is propagated to all downstream FDA/TDA steps.
+
+```{r sec2_4-registration-panels}
+selected_hr <- hr_method_map[[registration_choice]]
+if (is.null(selected_hr)) selected_hr <- hr_none
+
+warp_first <- grid
+if (registration_choice == "continuous" && !is.null(cont_reg_obj) && !is.null(cont_reg_obj$warpfd)) {
+  wmat <- eval.fd(grid, cont_reg_obj$warpfd)
+  if (is.matrix(wmat) && ncol(wmat) >= 1) warp_first <- wmat[, 1]
+} else if (registration_choice == "landmark" && !is.null(landmark_obj) && !is.null(landmark_obj$warpfd)) {
+  wmat <- eval.fd(grid, landmark_obj$warpfd)
+  if (is.matrix(wmat) && ncol(wmat) >= 1) warp_first <- wmat[, 1]
+} else if (registration_choice == "peak-shift" && length(peak_shifts) >= 1) {
+  warp_first <- grid + peak_shifts[1]
+}
+
+oldpar <- par(no.readonly = TRUE)
+on.exit(par(oldpar))
+par(mfrow = c(1, 3), mar = c(4, 4, 2, 1))
+
+matplot(grid, hr_none, type = "l", lty = 1, col = rgb(0, 0, 0, 0.14),
+        xlab = "t", ylab = "HR (bpm)", main = "Unregistered curves")
+
+matplot(grid, selected_hr, type = "l", lty = 1, col = rgb(29/255, 78/255, 137/255, 0.20),
+        xlab = "t", ylab = "HR (bpm)", main = paste0("Selected: ", registration_choice))
+
+plot(grid, grid, type = "l", lwd = 2, col = "gray60",
+     ylim = c(0, 1), xlab = "t", ylab = "h(t)", main = "Warping h(t) first run")
+lines(grid, pmin(pmax(warp_first, 0), 1), lwd = 2, col = "#1D4E89")
+```
+
+Registration diagnostics across unregistered, peak-shift, landmark, and continuous options show no method that improves phase alignment without adding distortion. I therefore keep the unregistered smoothed curves (`registration_choice = "none"`) for all downstream FDA/TDA steps.
+
+
+## 4. Exploratory FDA
+
+This section uses non-parametric tools to summarize smoothed trajectories and evaluate temperature-related variation. I present overall and temperature-stratified mean curves, then use functional depth and boxplots to identify atypical runs. Finally, I apply FPCA and clustering to build low-dimensional representations for later regression and TDA.
+### 4.1 Functional summary
+
+```{r functional-objects}
+hr_reg_fd    <- Data2fd(grid, hr_reg_mat, basis_fd)
+speed_reg_fd <- Data2fd(grid, speed_reg_mat, basis_fd)
+hr_eval      <- hr_reg_mat
+speed_eval   <- speed_reg_mat
+
+eff_eval <- speed_eval / pmax(hr_eval, 1e-6)
+eff_fd <- Data2fd(argvals = grid, y = eff_eval, basisobj = hr_reg_fd$basis)
+
+temp_breaks <- unique(quantile(meta_fda$temperature_2m_c, probs = c(0, 1/3, 2/3, 1), na.rm = TRUE))
+if (length(temp_breaks) < 4) {
+  temp_breaks <- seq(
+    min(meta_fda$temperature_2m_c, na.rm = TRUE) - 1e-6,
+    max(meta_fda$temperature_2m_c, na.rm = TRUE) + 1e-6,
+    length.out = 4
+  )
+}
+
+meta_fda <- meta_fda %>%
+  mutate(
+    temp_bin = cut(
+      temperature_2m_c,
+      breaks = temp_breaks,
+      include.lowest = TRUE,
+      labels = c("Low", "Mid", "High")
+    )
+  )
+
+scalar_df <- tibble::tibble(
+  id = hr_ids,
+  hr_drift = colMeans(hr_eval[grid >= 0.8, , drop = FALSE], na.rm = TRUE) -
+    colMeans(hr_eval[grid <= 0.2, , drop = FALSE], na.rm = TRUE),
+  mean_efficiency = colMeans(eff_eval, na.rm = TRUE),
+  temp = meta_fda$temperature_2m_c
+)
+
+curve_summary <- function(mat, curve_name) {
+  tibble::tibble(
+    t_norm = grid,
+    mean = rowMeans(mat, na.rm = TRUE),
+    sd = apply(mat, 1, sd, na.rm = TRUE),
+    curve = curve_name
+  )
+}
+
+summary_long <- dplyr::bind_rows(
+  curve_summary(hr_eval, "Heart rate"),
+  curve_summary(speed_eval, "Speed"),
+  curve_summary(eff_eval, "Efficiency")
+)
+
+summary_stats_tbl <- summary_long %>%
+  group_by(curve) %>%
+  summarise(
+    mean_level = mean(mean, na.rm = TRUE),
+    mean_sd = mean(sd, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+summary_stats_tbl
+```
+Heart-rate trajectories average around 140 bpm and show much larger absolute variation than efficiency, so efficiency is better interpreted as a fine-grained modulation metric than a level metric.
+
+```{r overall-summary-plot}
+summary_long %>%
+  filter(curve %in% c("Heart rate", "Efficiency")) %>%
+  ggplot(aes(t_norm, mean, color = curve, fill = curve)) +
+  geom_line(linewidth = 0.9) +
+  geom_ribbon(aes(ymin = mean - sd, ymax = mean + sd), alpha = 0.20, linewidth = 0) +
+  labs(
+    title = "Mean Functional Trajectories with SD Bands",
+    x = "Normalized time",
+    y = "Value",
+    color = "Curve",
+    fill = "Curve"
+  ) +
+  theme_minimal(base_size = 12)
+```
+The overall mean curves show a rapid HR rise into a mid-run plateau around 140 bpm, while efficiency varies on a much smaller scale. Pointwise SD bands are relatively stable over time, suggesting that between-run variability is driven more by level differences than abrupt shape changes.
+
+```{r temperature-stratified-means}
+temp_mean_long <- purrr::map_dfr(levels(meta_fda$temp_bin), function(g) {
+  idx <- which(meta_fda$temp_bin == g)
+  if (length(idx) == 0) return(NULL)
+  tibble::tibble(
+    t_norm = rep(grid, 2),
+    mean_value = c(
+      rowMeans(hr_eval[, idx, drop = FALSE], na.rm = TRUE),
+      rowMeans(eff_eval[, idx, drop = FALSE], na.rm = TRUE)
+    ),
+    curve = rep(c("Heart rate", "Efficiency"), each = length(grid)),
+    temp_bin = g
+  )
+})
+
+temp_mean_long %>%
+  ggplot(aes(t_norm, mean_value, color = temp_bin)) +
+  geom_line(linewidth = 0.85) +
+  scale_color_manual(values = temp_bin_palette, drop = FALSE) +
+  facet_wrap(~curve, scales = "free_y") +
+  labs(
+    title = "Temperature-Stratified Mean Curves",
+    subtitle = "Low, Mid, High temperature tertiles",
+    x = "Normalized time",
+    y = "Mean trajectory value",
+    color = "Temp bin"
+  ) +
+  theme_minimal(base_size = 12)
+```
+Temperature stratification reveals a clear shift in both trajectories: high-temperature runs have consistently higher HR levels and slightly lower efficiency across normalized time.
+
+Overall and temperature-stratified functional summaries show mainly level shifts (higher HR and lower efficiency in hotter bins) rather than abrupt new shapes. These smoothed functional objects are therefore carried forward as the main representation for depth, FPCA, and regression.
+
+### 4.2  Detect atypical shapes via depth
+
+In this step, I compute depth for HR and efficiency. The functional boxplot is shown for HR, using the standard central 50% band and a 5% low-depth outlier rule.
+
+```{r depth-outliers}
+compute_mbd <- function(mat) {
+  n <- ncol(mat)
+  m <- nrow(mat)
+  if (n <= 2) return(rep(1, n))
+  cmb <- utils::combn(n, 2)
+  inside_count <- numeric(n)
+  for (p in seq_len(ncol(cmb))) {
+    i <- cmb[1, p]
+    j <- cmb[2, p]
+    lower <- pmin(mat[, i], mat[, j])
+    upper <- pmax(mat[, i], mat[, j])
+    inside_count <- inside_count + colSums((mat >= lower) & (mat <= upper), na.rm = TRUE)
+  }
+  inside_count / (choose(n, 2) * m)
+}
+
+depth_tbl <- tibble::tibble(
+  id = hr_ids,
+  hr_depth = compute_mbd(hr_eval),
+  eff_depth = compute_mbd(eff_eval)
+) %>%
+  left_join(meta_fda %>% dplyr::select(id, temp_bin, temperature_2m_c), by = "id") %>%
+  arrange(hr_depth)
+
+n_outliers <- max(1, ceiling(0.05 * nrow(depth_tbl)))
+outlier_ids <- depth_tbl %>% slice_head(n = n_outliers) %>% pull(id)
+
+depth_tbl %>% slice_head(n = 10)
+```
+Lower `hr_depth` indicates less central trajectory shape; these runs are flagged for contextual review rather than automatically discarded.
+
+
+
+```{r functional-boxplot}
+central_n <- max(2, ceiling(0.5 * length(hr_ids)))
+central_ids <- depth_tbl %>% arrange(desc(hr_depth)) %>% slice_head(n = central_n) %>% pull(id)
+central_cols <- match(central_ids, hr_ids)
+median_id <- depth_tbl %>% arrange(desc(hr_depth)) %>% slice(1) %>% pull(id)
+median_col <- match(median_id, hr_ids)
+outlier_cols <- match(outlier_ids, hr_ids)
+
+hr_box_tbl <- tibble::tibble(
+  t_norm = grid,
+  lower = apply(hr_eval[, central_cols, drop = FALSE], 1, min, na.rm = TRUE),
+  upper = apply(hr_eval[, central_cols, drop = FALSE], 1, max, na.rm = TRUE),
+  median = hr_eval[, median_col]
+)
+
+outlier_long <- if (length(outlier_cols) > 0) {
+  tibble::tibble(
+    t_norm = rep(grid, length(outlier_cols)),
+    hr = as.vector(hr_eval[, outlier_cols, drop = FALSE]),
+    id = rep(hr_ids[outlier_cols], each = length(grid))
+  )
+} else {
+  tibble::tibble(t_norm = numeric(0), hr = numeric(0), id = character(0))
+}
+
+ggplot() +
+  geom_ribbon(data = hr_box_tbl, aes(t_norm, ymin = lower, ymax = upper), fill = "#BFD7EA", alpha = 0.55) +
+  geom_line(data = hr_box_tbl, aes(t_norm, median), color = "#0B3C5D", linewidth = 0.95) +
+  geom_line(data = outlier_long, aes(t_norm, hr, group = id), color = "#C0392B", alpha = 0.45, linewidth = 0.45) +
+  labs(
+    title = "Functional Boxplot (HR): Central Band + Outliers",
+    x = "Normalized time",
+    y = "Heart rate (bpm)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+Interpretation: the blue band is the typical HR envelope, the dark line is the most central run, and red lines are atypical shapes for contextual inspection.
+
+
+```{r sec3_2-outlier-summary}
+meta_fda %>%
+  filter(id %in% outlier_ids) %>%
+  dplyr::select(id, temp_bin, temperature_2m_c, distance_km, duration_sec)
+```
+Depth scores and the functional boxplot identify a small subset of atypical HR trajectories, with a higher share in hotter conditions. I keep these runs in the dataset but track them as robustness-sensitive observations.
+
+### 4.3 FPCA and Score-Space Structure
+
+FPCA is applied to the selected functional representation, with `nharm` chosen by cumulative-variance thresholds and scores used in downstream modeling.
+
+#### 4.3.1 FPCA decomposition and component selection
+
+Let \(\mu(t)=\frac{1}{n}\sum_i h_i(t)\) and \(z_i(t)=h_i(t)-\mu(t)\). FPCA solves the covariance eigenproblem
+\[
+\int_0^1 C(s,t)\psi_k(t)\,dt = \lambda_k\psi_k(s),
+\quad
+C(s,t)=\frac{1}{n}\sum_{i=1}^n z_i(s)z_i(t).
+\]
+Scores are
+\[
+\xi_{ik}=\langle z_i,\psi_k\rangle=\int_0^1 z_i(t)\psi_k(t)\,dt,
+\]
+and reconstruction uses
+\[
+h_i(t)\approx \mu(t)+\sum_{k=1}^{q}\xi_{ik}\psi_k(t).
+\]
+
+In this notebook, \(q\) is selected on a variance-coverage rule (minimum \(q\) such that HR cumulative variance \(\ge 0.90\) and efficiency cumulative variance \(\ge 0.70\)).
+
+Notation used in FPCA:
+- \(\mu(t)\): sample mean HR curve.
+- \(z_i(t)\): centered curve for run \(i\) (\(h_i(t)-\mu(t)\)).
+- \(C(s,t)\): covariance surface across time points \(s,t\).
+- \(\psi_k(t)\): FPCA harmonic (eigenfunction) \(k\).
+- \(\lambda_k\): variance explained by harmonic \(k\).
+- \(\xi_{ik}\): FPCA score of run \(i\) on harmonic \(k\).
+- \(q\): number of retained harmonics/components.
+- \(\Psi\): matrix of retained harmonics; \(\Xi\): score matrix.
+- \(R\): orthogonal rotation matrix (\(R^\top R = I\)); used in VARIMAX.
+
+```{r fpca-experiment}
+max_nharm <- max(2, min(8, ncol(hr_eval) - 1))
+nharm_grid <- seq(2, max_nharm)
+
+fpca_experiment <- purrr::map_dfr(nharm_grid, function(k) {
+  hr_pca_k <- pca.fd(hr_reg_fd, nharm = k, centerfns = TRUE)
+  eff_pca_k <- pca.fd(eff_fd, nharm = k, centerfns = TRUE)
+  tibble::tibble(
+    nharm = k,
+    hr_cumvar = sum(hr_pca_k$varprop[1:k]),
+    eff_cumvar = sum(eff_pca_k$varprop[1:k])
+  )
+})
+
+fpca_choice <- fpca_experiment %>%
+  filter(hr_cumvar >= 0.90, eff_cumvar >= 0.70) %>%
+  arrange(nharm) %>%
+  slice(1)
+
+if (nrow(fpca_choice) == 0) {
+  fpca_choice <- fpca_experiment %>% arrange(desc(hr_cumvar + eff_cumvar)) %>% slice(1)
+}
+
+hr_pca <- pca.fd(hr_reg_fd, nharm = fpca_choice$nharm[[1]], centerfns = TRUE)
+fpca_scores <- tibble::tibble(
+  id = hr_ids,
+  temperature_2m_c = meta_fda$temperature_2m_c,
+  hr_pc1 = hr_pca$scores[, 1],
+  hr_pc2 = ifelse(ncol(hr_pca$scores) >= 2, hr_pca$scores[, 2], NA_real_),
+  hr_pc3 = ifelse(ncol(hr_pca$scores) >= 3, hr_pca$scores[, 3], NA_real_)
+)
+
+fpca_experiment
+```
+The FPCA sensitivity analysis shows that about 90% of HR variance is captured with `r fpca_choice$nharm[[1]]` components, while efficiency reaches around `r fmt_num(fpca_choice$eff_cumvar[[1]], 3)` cumulative variance at the same dimensionality. This supports a moderate number of harmonics for downstream modeling without overfitting high-frequency noise.
+
+
+```{r fpca-variance-plot}
+fpca_experiment %>%
+  pivot_longer(cols = c(hr_cumvar, eff_cumvar), names_to = "curve", values_to = "cumvar") %>%
+  mutate(curve = recode(curve, hr_cumvar = "HR(t)", eff_cumvar = "Efficiency(t)")) %>%
+  ggplot(aes(nharm, cumvar, color = curve)) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2) +
+  geom_hline(yintercept = 0.90, linetype = 2, color = "gray50") +
+  labs(
+    title = "FPCA Cumulative Variance by Component Count",
+    x = "nharm",
+    y = "Cumulative explained variance",
+    color = "Curve type"
+  ) +
+  theme_minimal(base_size = 12)
+```
+I use this figure to identify the smallest `nharm` that crosses practical variance thresholds without adding noisy components.
+
+
+```{r fpca-score-plot}
+fpca_scores %>%
+  ggplot(aes(hr_pc1, hr_pc2, color = temperature_2m_c)) +
+  geom_point(alpha = 0.8, size = 2) +
+  scale_color_viridis_c(option = "C") +
+  labs(
+    title = "HR FPCA Score Space by Temperature",
+    x = "PC1 score",
+    y = "PC2 score",
+    color = "Temp (C)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+In FPCA score space, most runs cluster in a narrow band with only a mild temperature gradient along PC1. This suggests temperature is associated with overall HR level but does not fully explain the main mode of functional variation.
+
+The selected dimensionality is `r fpca_choice$nharm[[1]]` harmonics, giving HR cumulative variance `r fmt_num(fpca_choice$hr_cumvar[[1]], 3)` and efficiency cumulative variance `r fmt_num(fpca_choice$eff_cumvar[[1]], 3)`. This indicates HR needs relatively richer structure, while efficiency reaches acceptable coverage earlier.
+
+
+```{r}
+fpca_scores %>%
+  left_join(depth_tbl %>% dplyr::select(id, eff_depth), by = "id") %>%
+  left_join(meta_fda %>% dplyr::select(id, temp_bin), by = "id") %>%
+  ggplot(aes(hr_pc1, eff_depth, color = temp_bin)) +
+  geom_point(alpha = 0.8, size = 2) +
+  scale_color_manual(values = temp_bin_palette, drop = FALSE) +
+  labs(
+    title = "HR PC1 vs Efficiency Depth",
+    subtitle = "Colored by temperature bin",
+    x = "HR PC1 score",
+    y = "Efficiency depth (MBD)",
+    color = "Temp bin"
+  ) +
+  theme_minimal(base_size = 12)
+```
+Efficiency depth declines toward high HR PC1 extremes, indicating that runs with stronger global HR elevation are more likely to have atypical efficiency shapes. Hot-condition runs are more frequent in this high-PC1/low-depth region, consistent with a heat-linked shift toward less central functional behavior.
+
+
+#### 4.3.2 Clustering extension (scores + depth)
+
+This extension uses FPCA scores plus depth features for unsupervised grouping. If cluster temperature distributions differ (small Kruskal-Wallis p-value), temperature is not only a regression covariate but also associated with distinct functional regimes.
+
+
+```{r depth-fpca-clustering}
+cluster_df <- fpca_scores %>%
+  left_join(depth_tbl %>% dplyr::select(id, hr_depth, eff_depth), by = "id") %>%
+  left_join(meta_fda %>% dplyr::select(id, temp_bin), by = "id")
+
+feature_cols <- c("hr_pc1", "hr_pc2", "hr_pc3", "hr_depth", "eff_depth")
+feature_cols <- feature_cols[feature_cols %in% names(cluster_df)]
+
+cluster_dat <- cluster_df %>%
+  dplyr::select(id, temperature_2m_c, temp_bin, all_of(feature_cols)) %>%
+  tidyr::drop_na()
+
+feature_sd <- cluster_dat %>%
+  dplyr::select(all_of(feature_cols)) %>%
+  summarise(across(everything(), ~ sd(.x, na.rm = TRUE))) %>%
+  tidyr::pivot_longer(everything(), names_to = "feature", values_to = "sd")
+
+feature_keep <- feature_sd %>%
+  filter(is.finite(sd), sd > 0) %>%
+  pull(feature)
+
+if (length(feature_keep) < 2) {
+  feature_keep <- feature_sd %>% filter(is.finite(sd)) %>% pull(feature)
+}
+
+if (length(feature_keep) == 0 || nrow(cluster_dat) < 4) {
+  k_eval <- tibble::tibble(k = NA_integer_, avg_silhouette = NA_real_)
+  k_star <- NA_integer_
+  cluster_dat <- cluster_dat %>% mutate(cluster = factor("1"))
+} else {
+  feature_mat <- as.matrix(cluster_dat %>% dplyr::select(all_of(feature_keep)))
+  feature_mat <- scale(feature_mat)
+  feature_mat[!is.finite(feature_mat)] <- 0
+
+  n_obs <- nrow(feature_mat)
+  n_unique <- nrow(unique(feature_mat))
+  max_k <- min(4, n_obs - 1, n_unique)
+
+  if (max_k < 2) {
+    k_eval <- tibble::tibble(k = NA_integer_, avg_silhouette = NA_real_)
+    k_star <- NA_integer_
+    cluster_dat <- cluster_dat %>% mutate(cluster = factor("1"))
+  } else {
+    k_grid <- 2:max_k
+    k_eval <- purrr::map_dfr(k_grid, function(k) {
+      tryCatch({
+        km <- kmeans(feature_mat, centers = k, nstart = 40)
+        sil <- cluster::silhouette(km$cluster, dist(feature_mat))
+        tibble::tibble(k = k, avg_silhouette = mean(sil[, "sil_width"], na.rm = TRUE))
+      }, error = function(e) {
+        tibble::tibble(k = k, avg_silhouette = NA_real_)
+      })
+    })
+
+    k_star <- k_eval %>%
+      filter(is.finite(avg_silhouette)) %>%
+      arrange(desc(avg_silhouette), k) %>%
+      slice(1) %>%
+      pull(k)
+
+    if (length(k_star) == 0 || !is.finite(k_star)) {
+      k_star <- 2
+    }
+
+    km_star <- kmeans(feature_mat, centers = k_star, nstart = 80)
+    cluster_dat <- cluster_dat %>% mutate(cluster = factor(km_star$cluster))
+  }
+}
+
+cluster_temp_summary <- cluster_dat %>%
+  group_by(cluster) %>%
+  summarise(
+    n_runs = n(),
+    mean_temp = mean(temperature_2m_c, na.rm = TRUE),
+    median_temp = median(temperature_2m_c, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+cluster_temp_test <- if (dplyr::n_distinct(cluster_dat$cluster) > 1) {
+  kruskal.test(temperature_2m_c ~ cluster, data = cluster_dat)
+} else {
+  list(p.value = NA_real_)
+}
+
+k_eval
+```
+Clustering on FPCA and depth features yields `r k_star` functional groups with moderate, not sharp, separation by silhouette. Temperature boxplots show an exploratory gradient across clusters, with warmer sessions appearing more often in higher-HR groups, consistent with temperature-stratified mean curves.
+
+
+```{r depth-fpca-clustering-plot}
+cluster_dat %>%
+  ggplot(aes(hr_pc1, hr_pc2, color = cluster)) +
+  geom_point(size = 2, alpha = 0.85) +
+  labs(
+    title = "Clusters in FPCA Score Space",
+    subtitle = ifelse(
+      is.finite(k_star),
+      paste0("Selected k = ", k_star, " by average silhouette"),
+      "Single-cluster fallback (insufficient distinct observations)"
+    ),
+    x = "HR PC1",
+    y = "HR PC2",
+    color = "Cluster"
+  ) +
+  theme_minimal(base_size = 12)
+```
+Clusters separate mainly along HR PC1: lower-PC1 clusters are descriptively cooler on average, while higher-PC1 clusters are descriptively warmer on average. This pattern is used as exploratory context and is not treated as standalone inferential proof.
+
+```{r cluster-temperature}
+cluster_temp_summary
+```
+This summary shows whether cluster-level temperature differences are large enough to justify formal interpretation.
+
+```{r cluster-temperature-plot}
+cluster_dat %>%
+  ggplot(aes(cluster, temperature_2m_c, fill = cluster)) +
+  geom_boxplot(alpha = 0.85, outlier.alpha = 0.5, show.legend = FALSE) +
+  labs(
+    title = "Temperature by Functional Cluster",
+    subtitle = paste0("Kruskal-Wallis p-value = ", signif(cluster_temp_test$p.value, 3)),
+    x = "Cluster",
+    y = "Temperature (C)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+The Kruskal-Wallis p-value (`r signif(cluster_temp_test$p.value, 3)`) `r ifelse(is.finite(cluster_temp_test$p.value) && cluster_temp_test$p.value < 0.05, "suggests non-random temperature differences across clusters", "does not provide strong evidence of temperature differences across clusters")`. This clustering result is treated as exploratory support, not primary inferential evidence.
+
+FPCA and clustering summarize each run with low-dimensional scores and depth features that still align with a heat-related upward HR shift, although separation remains moderate. These reduced features are suitable for regression inputs and for cross-checking temperature effects outside raw curve space.
+
+## 5. Functional Regression with Temperature
+
+This section quantifies how temperature and other covariates relate to heart-rate trajectories. I first fit a scalar-on-function model for HR drift, then a function-on-scalar model for HR(t), and finally use pointwise ANOVA with BH adjustment plus a global permutation test to validate where and how strongly temperature acts over the run.
+
+**Model equations used in this section**
+
+Scalar-on-function (implemented through efficiency FPCA scores) follows:
+\[
+\text{HRdrift}_i
+=
+\alpha + \gamma\,\text{Temp}_i + \sum_{k=1}^{q_e}\theta_k\,\xi^{(e)}_{ik} + \eta_i,
+\]
+where \(\xi^{(e)}_{ik}\) are FPCA scores of \(e_i(t)\). This is the score-truncated form of a functional linear effect \(\int \beta_e(t)e_i(t)\,dt\).
+
+Main function-on-scalar model:
+\[
+h_i(t)
+=
+\beta_0(t) + \beta_1(t)\,\text{Temp}_i + \beta_2(t)\,\text{Humidity}_i
++ \beta_3(t)\,\text{Wind}_i + \cdots + \varepsilon_i(t).
+\]
+
+Coefficient functions are estimated with roughness penalties on \(\beta_k\):
+\[
+\min_{\{\beta_k\}}
+\sum_{i=1}^n \int_0^1
+\left[h_i(t)-\sum_k z_{ik}\beta_k(t)\right]^2 dt
++
+\sum_k \lambda_k \int_0^1 \{D^2\beta_k(t)\}^2 dt.
+\]
+
+Temperature effect-time coverage is summarized by
+\[
+\text{SigShare}_{\text{temp}}
+=
+\frac{1}{|T|}
+\sum_{t\in T}
+\mathbf 1\!\left(0\notin[\hat\beta_{\text{temp}}(t)\pm2\,\widehat{se}(t)]\right),
+\]
+with a pointwise \(p\)-value fallback when standard-error extraction is unavailable.
+
+Notation used in regression formulas:
+- \(\text{HRdrift}_i\): HR drift for run \(i\) (late-run minus early-run HR).
+- \(\text{Temp}_i\): temperature covariate for run \(i\) (scaled in modeling code).
+- \(\xi^{(e)}_{ik}\): FPCA score \(k\) from efficiency curve \(e_i(t)\).
+- \(q_e\): number of efficiency FPCA scores retained in scalar-on-function model.
+- \(\alpha,\gamma,\theta_k\): scalar regression coefficients.
+- \(\eta_i\): scalar residual error.
+- \(h_i(t)\): HR curve of run \(i\); \(\beta_k(t)\): time-varying coefficient function.
+- \(z_{ik}\): scalar covariate value for run \(i\), covariate \(k\).
+- \(\varepsilon_i(t)\): functional residual term.
+- \(\lambda_k\): smoothness penalty weight for coefficient function \(\beta_k(t)\).
+- \(T\): evaluation time grid; \(|T|\): number of grid points.
+- \(\mathbf 1(\cdot)\): indicator function (1 if condition is true, 0 otherwise).
+- \(\hat\beta_{\text{temp}}(t)\pm2\widehat{se}(t)\): approximate 95% pointwise interval.
+
+### 5.1 Scalar-on-function
+
+```{r scalar-on-function}
+nharm_eff_scalar <- max(1, min(4, ncol(eff_eval) - 1))
+eff_pca_for_scalar <- pca.fd(eff_fd, nharm = nharm_eff_scalar, centerfns = TRUE)
+eff_score_tbl <- as_tibble(eff_pca_for_scalar$scores[, seq_len(nharm_eff_scalar), drop = FALSE])
+names(eff_score_tbl) <- paste0("eff_pc", seq_len(nharm_eff_scalar))
+
+scalar_sofr_df <- bind_cols(
+  scalar_df,
+  eff_score_tbl
+)
+
+sofr_formula <- as.formula(
+  paste0("hr_drift ~ temp + ", paste(names(eff_score_tbl), collapse = " + "))
+)
+sofr_fit <- lm(sofr_formula, data = scalar_sofr_df)
+sofr_r2 <- summary(sofr_fit)$r.squared
+
+sofr_coef_tbl <- as.data.frame(summary(sofr_fit)$coefficients) %>%
+  tibble::rownames_to_column("term") %>%
+  dplyr::rename(
+    estimate = Estimate,
+    std_error = `Std. Error`,
+    t_value = `t value`,
+    p_value = `Pr(>|t|)`
+  )
+
+sofr_coef_tbl
+```
+In this coefficient table, I focus on the sign and p-value of `temp` and the leading efficiency PCs to interpret directional effects on HR drift.
+
+```{r scalar-on-function-plot}
+tibble::tibble(
+  observed = scalar_sofr_df$hr_drift,
+  fitted = fitted(sofr_fit)
+) %>%
+  ggplot(aes(observed, fitted)) +
+  geom_point(alpha = 0.75) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, color = "gray40") +
+  labs(
+    title = "Scalar-on-Function Model",
+    subtitle = "Outcome: HR drift; predictors: FPCA(eff) + temp",
+    x = "Observed HR drift",
+    y = "Fitted HR drift"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+Runs with higher observed HR drift are generally predicted with higher fitted drift, so the model captures the main direction of effect. Most points cluster near the diagonal, but extreme positive and negative drifts are partly underfit, suggesting that scalar summaries and a few FPCA scores capture broad behavior while missing some session-specific dynamics. This motivates the function-on-scalar model, where temperature effects can vary across normalized time rather than being compressed into one drift value.
+
+
+```{r scalar-response-freg-course}
+scalar_course_df <- scalar_df %>%
+  left_join(meta_fda %>% dplyr::select(id, temperature_2m_c), by = "id") %>%
+  arrange(match(id, hr_ids))
+
+eff_scalar_mat <- eval.fd(grid, eff_fd)
+id_pos <- match(scalar_course_df$id, hr_ids)
+keep_id <- is.finite(id_pos)
+scalar_course_df <- scalar_course_df %>% slice(which(keep_id))
+eff_scalar_mat <- eff_scalar_mat[, id_pos[keep_id], drop = FALSE]
+stopifnot(identical(scalar_course_df$id, hr_ids[id_pos[keep_id]]))
+
+keep_scalar <- is.finite(scalar_course_df$hr_drift) &
+  is.finite(scalar_course_df$temperature_2m_c)
+
+y_scalar <- scalar_course_df$hr_drift[keep_scalar]
+temp_scalar <- safe_scale(scalar_course_df$temperature_2m_c[keep_scalar])
+eff_scalar_mat <- eff_scalar_mat[, keep_scalar, drop = FALSE]
+
+const_basis <- create.constant.basis(c(0, 1))
+beta_const_par <- fdPar(const_basis, Lfdobj = 0, lambda = 0)
+beta_temp_par <- fdPar(const_basis, Lfdobj = 0, lambda = 0)
+
+# Pointwise standardization across runs at each time grid point.
+eff_scalar_mu <- rowMeans(eff_scalar_mat, na.rm = TRUE)
+eff_scalar_sd <- apply(eff_scalar_mat, 1, sd, na.rm = TRUE)
+eff_scalar_sd[!is.finite(eff_scalar_sd) | eff_scalar_sd < 1e-6] <- 1
+eff_scalar_z <- sweep(sweep(eff_scalar_mat, 1, eff_scalar_mu, "-"), 1, eff_scalar_sd, "/")
+eff_scalar_z <- as.matrix(eff_scalar_z)
+if (nrow(eff_scalar_z) != length(grid) && ncol(eff_scalar_z) == length(grid)) {
+  eff_scalar_z <- t(eff_scalar_z)
+}
+eff_scalar_fd <- Data2fd(argvals = grid, y = eff_scalar_z, basisobj = eff_fd$basis)
+
+eff_beta_basis <- create.bspline.basis(rangeval = c(0, 1), nbasis = 15, norder = 4)
+beta_eff_par <- fdPar(eff_beta_basis, Lfdobj = 2, lambda = 1e-4)
+
+xfdlist_scalar <- list(
+  const = rep(1, length(y_scalar)),
+  temp = temp_scalar,
+  eff = eff_scalar_fd
+)
+betalist_scalar <- list(
+  const = beta_const_par,
+  temp = beta_temp_par,
+  eff = beta_eff_par
+)
+
+scalar_freg_fit <- fRegress(y_scalar, xfdlist_scalar, betalist_scalar)
+yhat_scalar <- if (!is.null(scalar_freg_fit$yhat)) {
+  as.numeric(scalar_freg_fit$yhat)
+} else if (!is.null(scalar_freg_fit$yhatfd)) {
+  as.numeric(eval.fd(0.5, scalar_freg_fit$yhatfd))
+} else {
+  rep(mean(y_scalar, na.rm = TRUE), length(y_scalar))
+}
+if (length(yhat_scalar) != length(y_scalar)) {
+  yhat_scalar <- rep(mean(y_scalar, na.rm = TRUE), length(y_scalar))
+}
+resid_scalar <- y_scalar - yhat_scalar
+r2_scalar <- 1 - sum(resid_scalar^2, na.rm = TRUE) / sum((y_scalar - mean(y_scalar, na.rm = TRUE))^2, na.rm = TRUE)
+
+sigma2_scalar <- var(resid_scalar, na.rm = TRUE)
+SigmaE_scalar <- diag(rep(sigma2_scalar, length(y_scalar)))
+y2cMap_scalar <- diag(length(y_scalar))
+scalar_freg_for_stderr <- scalar_freg_fit
+if (is.null(scalar_freg_for_stderr$yfdobj)) {
+  scalar_freg_for_stderr$yfdobj <- y_scalar
+}
+if (is.null(scalar_freg_for_stderr$yhatfdobj)) {
+  scalar_freg_for_stderr$yhatfdobj <- yhat_scalar
+}
+scalar_freg_stderr <- tryCatch(
+  fRegress.stderr(scalar_freg_for_stderr, y2cMap = y2cMap_scalar, SigmaE = SigmaE_scalar),
+  error = function(e) NULL
+)
+
+get_scalar_coef <- function(beta_obj) {
+  if (!is.null(beta_obj$fd)) {
+    as.numeric(eval.fd(0.5, beta_obj$fd))
+  } else {
+    NA_real_
+  }
+}
+
+scalar_freg_course_tbl <- tibble::tibble(
+  model = "Scalar response via fRegress",
+  r_squared = r2_scalar,
+  intercept_hat = get_scalar_coef(scalar_freg_fit$betaestlist$const),
+  temp_hat = get_scalar_coef(scalar_freg_fit$betaestlist$temp),
+  stderr_available = !is.null(scalar_freg_stderr)
+)
+
+scalar_freg_course_tbl
+```
+Here `r_squared` indicates fit quality, while `stderr_available` indicates whether uncertainty bands can be shown for \(\beta_{eff}(t)\).
+
+```{r scalar-response-freg-beta-plot}
+beta_eff_fd <- if (!is.null(scalar_freg_fit$betaestlist$eff$fd)) scalar_freg_fit$betaestlist$eff$fd else NULL
+beta_eff <- if (!is.null(beta_eff_fd)) as.vector(eval.fd(grid, beta_eff_fd)) else rep(NA_real_, length(grid))
+
+se_eff_fd <- if (!is.null(scalar_freg_stderr)) {
+  extract_stderr_fd(
+    scalar_freg_stderr,
+    term_name = "eff",
+    term_index = which(names(xfdlist_scalar) == "eff")
+  )
+} else {
+  NULL
+}
+se_eff <- if (!is.null(se_eff_fd)) as.vector(eval.fd(grid, se_eff_fd)) else rep(NA_real_, length(grid))
+ci_available <- any(is.finite(se_eff))
+
+beta_eff_tbl <- tibble::tibble(
+  t_norm = grid,
+  beta_eff = beta_eff,
+  lower = if (ci_available) beta_eff - 2 * se_eff else NA_real_,
+  upper = if (ci_available) beta_eff + 2 * se_eff else NA_real_
+)
+
+beta_eff_plot <- ggplot(beta_eff_tbl, aes(t_norm, beta_eff)) +
+  geom_hline(yintercept = 0, linetype = 2, color = "gray45")
+
+if (ci_available) {
+  beta_eff_plot <- beta_eff_plot +
+    geom_ribbon(aes(ymin = lower, ymax = upper), fill = "#D9C2F0", alpha = 0.4)
+}
+
+beta_eff_plot <- beta_eff_plot +
+  geom_line(color = "#5E3C99", linewidth = 0.9) +
+  labs(
+    title = "Scalar-Response fRegress: Efficiency Coefficient",
+    subtitle = ifelse(
+      ci_available,
+      "xfdlist/betalist with approx. 95% CI",
+      "xfdlist/betalist (line only: stderr unavailable)"
+    ),
+    x = "Normalized time",
+    y = expression(beta[eff](t))
+  ) +
+  theme_minimal(base_size = 12)
+
+beta_eff_plot
+```
+Section 5.1 combines score-based scalar-on-function regression and direct scalar-response `fRegress`, and both provide directionally consistent HR-drift evidence. I treat this as methodological triangulation and use Section 5.2 as the primary inferential result.
+
+
+
+### 5.2 Main function-on-scalar regression
+
+```{r functional-regression}
+y_fd <- hr_reg_fd
+y_eval <- hr_eval
+y2cMap_fd <- tryCatch(eval.basis(grid, y_fd$basis), error = function(e) NULL)
+
+meta_scaled <- meta_fda %>%
+  transmute(
+    id,
+    temp = safe_scale(temperature_2m_c),
+    humidity = safe_scale(relative_humidity_2m_pct),
+    wind = safe_scale(wind_speed_10m_kmh),
+    distance = safe_scale(distance_km),
+    duration = safe_scale(duration_sec)
+  )
+
+ybasis <- hr_reg_fd$basis
+zero_fd <- fd(matrix(0, nrow = ybasis$nbasis, ncol = 1), ybasis)
+
+build_beta_list <- function(term_names) {
+  out <- lapply(term_names, function(x) fdPar(zero_fd, Lfdobj = 2, lambda = 1e-2))
+  names(out) <- term_names
+  out
+}
+
+build_xfd_list <- function(meta, term_names) {
+  out <- list(const = rep(1, nrow(meta)))
+  for (nm in term_names) out[[nm]] <- meta[[nm]]
+  out
+}
+
+run_freg_spec <- function(term_names, spec_name) {
+  xfd_list <- build_xfd_list(meta_scaled, term_names)
+  beta_list <- build_beta_list(names(xfd_list))
+  fit <- fRegress(y_fd, xfd_list, beta_list)
+
+  y_obs <- y_eval
+  y_hat <- eval.fd(grid, fit$yhatfd)
+  resid <- y_obs - y_hat
+  denom <- mean((sweep(y_obs, 1, rowMeans(y_obs), "-"))^2, na.rm = TRUE)
+  pseudo_r2 <- if (is.finite(denom) && denom > 0) {
+    1 - mean(resid^2, na.rm = TRUE) / denom
+  } else {
+    NA_real_
+  }
+
+  SigmaE <- var(t(resid))
+  stderr_obj <- tryCatch(
+    fRegress.stderr(fit, y2cMap = y2cMap_fd, SigmaE = SigmaE),
+    error = function(e) NULL
+  )
+
+  sig_share_temp <- NA_real_
+  if ("temp" %in% names(xfd_list)) {
+    beta_temp <- as.vector(eval.fd(grid, fit$betaestlist$temp$fd))
+    se_fd <- if (!is.null(stderr_obj)) extract_stderr_fd(stderr_obj, "temp", which(names(xfd_list) == "temp")) else NULL
+    se_temp <- if (!is.null(se_fd)) as.vector(eval.fd(grid, se_fd)) else rep(NA_real_, length(grid))
+    if (!all(is.na(se_temp))) {
+      sig_share_temp <- mean((beta_temp - 2 * se_temp) > 0 | (beta_temp + 2 * se_temp) < 0)
+    }
+    if (!is.finite(sig_share_temp)) {
+      # Fallback: pointwise linear tests when stderr extraction is unavailable.
+      rhs <- paste(term_names, collapse = " + ")
+      form <- as.formula(paste("y ~", rhs))
+      pvals <- apply(y_eval, 1, function(yi) {
+        dat <- meta_scaled %>% dplyr::select(all_of(term_names)) %>% mutate(y = yi)
+        fit_pt <- lm(form, data = dat)
+        coef_pt <- summary(fit_pt)$coefficients
+        if ("temp" %in% rownames(coef_pt)) coef_pt["temp", "Pr(>|t|)"] else NA_real_
+      })
+      pvals_adj <- p.adjust(pvals, method = "BH")
+      sig_share_temp <- mean(pvals_adj < 0.05, na.rm = TRUE)
+    }
+  }
+
+  list(
+    summary = tibble::tibble(
+      model_spec = spec_name,
+      terms = paste(term_names, collapse = " + "),
+      pseudo_r2 = pseudo_r2,
+      sig_share_temp = sig_share_temp
+    ),
+    fit = fit,
+    stderr = stderr_obj,
+    xfd_list = xfd_list
+  )
+}
+
+freg_specs <- list(
+  list(name = "temp_only", terms = c("temp")),
+  list(name = "weather", terms = c("temp", "humidity", "wind")),
+  list(name = "weather_plus_load", terms = c("temp", "humidity", "wind", "distance", "duration"))
+)
+
+freg_runs <- purrr::map(freg_specs, ~ run_freg_spec(.x$terms, .x$name))
+names(freg_runs) <- purrr::map_chr(freg_specs, "name")
+spec_complexity <- tibble::tibble(
+  model_spec = purrr::map_chr(freg_specs, "name"),
+  n_terms = purrr::map_int(freg_specs, ~ length(.x$terms))
+)
+freg_experiment <- purrr::map_dfr(freg_runs, "summary") %>%
+  left_join(spec_complexity, by = "model_spec")
+
+if (any(is.finite(freg_experiment$pseudo_r2))) {
+  best_r2 <- max(freg_experiment$pseudo_r2, na.rm = TRUE)
+  r2_tol <- 0.01
+  choice_name <- freg_experiment %>%
+    filter(is.finite(pseudo_r2), pseudo_r2 >= best_r2 - r2_tol) %>%
+    arrange(n_terms, desc(sig_share_temp)) %>%
+    slice(1) %>%
+    pull(model_spec)
+} else {
+  choice_name <- freg_experiment %>%
+    arrange(n_terms, desc(sig_share_temp)) %>%
+    slice(1) %>%
+    pull(model_spec)
+}
+
+freg_choice <- freg_experiment %>% filter(model_spec == choice_name)
+freg_best <- freg_runs[[choice_name]]
+
+freg_experiment
+```
+
+All three function-on-scalar models indicate a temperature signal over time, so the effect is not tied to a single specification. Model selection here prioritizes pseudo-\(R^2\) and then parsimony, while `sig_share_temp` is used as supporting evidence rather than the primary optimization target.
+```{r functional-regression-plot}
+freg_experiment %>%
+  mutate(
+    sig_share_plot = ifelse(is.finite(sig_share_temp), sig_share_temp, 0),
+    sig_label = ifelse(is.finite(sig_share_temp), fmt_num(sig_share_temp, 3), "NA")
+  ) %>%
+  mutate(model_spec = factor(model_spec, levels = model_spec[order(pseudo_r2)])) %>%
+  ggplot(aes(model_spec, sig_share_plot, fill = model_spec)) +
+  geom_col(width = 0.65, show.legend = FALSE) +
+  geom_point(size = 2, color = "#1B4965") +
+  geom_text(aes(label = sig_label), vjust = -0.35, size = 3.6, check_overlap = TRUE) +
+  scale_x_discrete(guide = guide_axis(n.dodge = 2)) +
+  ylim(0, 1) +
+  labs(
+    title = "Function-on-Scalar Model Comparison",
+    subtitle = "Temperature significant-time share",
+    x = "Model specification",
+    y = "Significant-time share for temperature effect"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 15, hjust = 1))
+```
+The estimated temperature effect is positive across the full run (`beta_temp(t) > 0`), meaning hotter sessions are associated with higher HR at almost every time point. The effect strengthens from early to mid/late run, peaks around `t ≈ 0.75-0.80`, and then declines slightly near the finish, consistent with cumulative heat stress during sustained effort.
+
+```{r temp-coefficient}
+beta_temp_tbl <- tibble::tibble(
+  t_norm = grid,
+  beta_temp = NA_real_,
+  lower = NA_real_,
+  upper = NA_real_
+)
+
+if ("temp" %in% names(freg_best$fit$betaestlist)) {
+  beta_temp <- as.vector(eval.fd(grid, freg_best$fit$betaestlist$temp$fd))
+  se_fd <- extract_stderr_fd(
+    freg_best$stderr,
+    term_name = "temp",
+    term_index = which(names(freg_best$xfd_list) == "temp")
+  )
+  se_temp <- if (!is.null(se_fd)) as.vector(eval.fd(grid, se_fd)) else rep(NA_real_, length(grid))
+  beta_temp_tbl <- tibble::tibble(
+    t_norm = grid,
+    beta_temp = beta_temp,
+    lower = beta_temp - 2 * se_temp,
+    upper = beta_temp + 2 * se_temp
+  )
+}
+
+ggplot(beta_temp_tbl, aes(t_norm, beta_temp)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), fill = "#AED9E0", alpha = 0.45) +
+  geom_line(color = "#1B4965", linewidth = 0.95) +
+  geom_hline(yintercept = 0, linetype = 2, color = "gray45") +
+  labs(
+    title = "Estimated Temperature Effect Function on HR(t)",
+    subtitle = "Line: beta_temp(t), ribbon: approx. 95% CI",
+    x = "Normalized time",
+    y = "beta_temp(t)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+Positive bands away from zero identify time regions where hotter sessions systematically raise HR beyond what is explained by other covariates.
+
+```{r temp-marginal-effect-table}
+temp_mean_c <- mean(meta_fda$temperature_2m_c, na.rm = TRUE)
+temp_sd_c <- stats::sd(meta_fda$temperature_2m_c, na.rm = TRUE)
+
+beta_valid <- beta_temp_tbl %>%
+  dplyr::filter(is.finite(beta_temp))
+
+if (nrow(beta_valid) == 0 || !is.finite(temp_sd_c) || temp_sd_c <= 0) {
+  marginal_effect_tbl <- tibble::tibble(
+    metric = "Temperature marginal effect conversion",
+    estimate = "NA",
+    comment = "Cannot compute conversion because beta_temp(t) or temperature SD is unavailable."
+  )
+} else {
+  peak_row <- beta_valid %>%
+    dplyr::slice_max(beta_temp, n = 1, with_ties = FALSE)
+
+  beta_peak_per_sd <- peak_row$beta_temp[[1]]
+  beta_peak_per_c <- beta_peak_per_sd / temp_sd_c
+  beta_mean_per_sd <- mean(beta_valid$beta_temp, na.rm = TRUE)
+  beta_mean_per_c <- beta_mean_per_sd / temp_sd_c
+
+  lower_per_c <- peak_row$lower[[1]] / temp_sd_c
+  upper_per_c <- peak_row$upper[[1]] / temp_sd_c
+  ci_txt <- if (is.finite(lower_per_c) && is.finite(upper_per_c)) {
+    paste0("[", fmt_num(lower_per_c, 3), ", ", fmt_num(upper_per_c, 3), "]")
+  } else {
+    "NA (stderr unavailable)"
+  }
+
+  marginal_effect_tbl <- tibble::tibble(
+    metric = c(
+      "Temperature mean (C)",
+      "Temperature SD (C)",
+      "Peak effect time (normalized t)",
+      "Peak beta_temp(t) per +1 SD temp (bpm)",
+      "Peak beta_temp(t) per +1C (bpm)",
+      "Peak beta_temp(t) 95% interval per +1C (bpm)",
+      "Average beta_temp(t) per +1 SD temp (bpm)",
+      "Average beta_temp(t) per +1C (bpm)",
+      "Peak effect for +5C (bpm)",
+      "Peak effect for +10C (bpm)"
+    ),
+    estimate = c(
+      fmt_num(temp_mean_c, 2),
+      fmt_num(temp_sd_c, 2),
+      fmt_num(peak_row$t_norm[[1]], 3),
+      fmt_num(beta_peak_per_sd, 3),
+      fmt_num(beta_peak_per_c, 3),
+      ci_txt,
+      fmt_num(beta_mean_per_sd, 3),
+      fmt_num(beta_mean_per_c, 3),
+      fmt_num(5 * beta_peak_per_c, 3),
+      fmt_num(10 * beta_peak_per_c, 3)
+    ),
+    comment = c(
+      "Observed average run-start temperature in the analysis sample.",
+      "Scaling factor used because temp is standardized in function-on-scalar models.",
+      "Location where the time-varying temperature effect is strongest.",
+      "Model coefficient in standardized temperature units.",
+      "Converted local marginal effect per 1C increase.",
+      "Approximate pointwise interval after conversion.",
+      "Time-averaged effect in standardized units.",
+      "Time-averaged marginal effect per 1C increase.",
+      "Peak local interpretation for a 5C temperature increase.",
+      "Peak local interpretation for a 10C temperature increase."
+    )
+  )
+}
+
+knitr::kable(
+  marginal_effect_tbl,
+  caption = "Temperature Marginal Effect Conversion (Function-on-Scalar Model)"
+)
+```
+This conversion table makes the interpretation explicit: `beta_temp(t)` is first estimated per +1 SD of temperature, then translated to per +1C units for practical statements.
+
+```{r functional-regression-residual-sd}
+yhat_best <- eval.fd(grid, freg_best$fit$yhatfd)
+resid_best <- y_eval - yhat_best
+
+resid_sd_tbl <- tibble::tibble(
+  t_norm = grid,
+  resid_sd = apply(resid_best, 1, sd, na.rm = TRUE)
+)
+
+ggplot(resid_sd_tbl, aes(t_norm, resid_sd)) +
+  geom_line(color = "#6A4C93", linewidth = 0.9) +
+  labs(
+    title = "Residual SD over Normalized Time",
+    subtitle = "Function-on-scalar residual diagnostic",
+    x = "Normalized time",
+    y = "SD of residuals"
+  ) +
+  theme_minimal(base_size = 12)
+```
+Residual-SD diagnostics show where model uncertainty is concentrated across the run; higher values indicate segments with substantial unmodeled variability.
+
+
+
+
+```{r fanova-diagnostic}
+fanova_pvals <- apply(y_eval, 1, function(y) {
+  fit <- lm(y ~ meta_fda$temp_bin)
+  an <- anova(fit)
+  as.numeric(an$`Pr(>F)`[1])
+})
+fanova_pvals_adj <- p.adjust(fanova_pvals, method = "BH")
+
+fanova_tbl <- tibble::tibble(
+  t_norm = grid,
+  p_value = fanova_pvals,
+  p_value_adj = fanova_pvals_adj,
+  significant = p_value < 0.05,
+  significant_adj = p_value_adj < 0.05
+)
+
+fanova_summary <- tibble::tibble(
+  share_time_significant_raw = mean(fanova_tbl$significant, na.rm = TRUE),
+  share_time_significant_adj = mean(fanova_tbl$significant_adj, na.rm = TRUE)
+)
+
+fanova_summary
+```
+Adjusted pointwise ANOVA p-values remain low over large parts of the run, supporting persistent HR differences across temperature bins while accounting for multiplicity across time points.
+
+```{r fanova-plot}
+ggplot(fanova_tbl, aes(t_norm, p_value_adj)) +
+  geom_line(color = "#2C7FB8", linewidth = 0.85) +
+  geom_hline(yintercept = 0.05, linetype = 2, color = "red") +
+  labs(
+    title = "Pointwise ANOVA Diagnostic",
+    subtitle = "Temperature-bin contrast over time (BH-adjusted p-values)",
+    x = "Normalized time",
+    y = "Adjusted ANOVA p-value"
+  ) +
+  theme_minimal(base_size = 12)
+```
+Roughly `r fmt_num(100 * fanova_summary$share_time_significant_adj[[1]], 1)`% of time points remain significant in pointwise ANOVA after BH adjustment, in line with the positive function-on-scalar temperature effect.
+
+```{r global-functional-test}
+best_terms <- freg_specs[[which(purrr::map_chr(freg_specs, "name") == choice_name)[1]]]$terms
+rhs_formula <- paste(best_terms, collapse = " + ")
+fit_formula <- as.formula(paste("y ~", rhs_formula))
+
+pointwise_temp_stats <- function(temp_vec) {
+  design_df <- meta_scaled %>% mutate(temp = temp_vec)
+  tvals <- rep(NA_real_, length(grid))
+  pvals <- rep(NA_real_, length(grid))
+
+  for (ii in seq_along(grid)) {
+    dat_ii <- design_df %>% mutate(y = y_eval[ii, ])
+    fit_ii <- lm(fit_formula, data = dat_ii)
+    coef_ii <- summary(fit_ii)$coefficients
+    if ("temp" %in% rownames(coef_ii)) {
+      tvals[ii] <- coef_ii["temp", "t value"]
+      pvals[ii] <- coef_ii["temp", "Pr(>|t|)"]
+    }
+  }
+  list(tvals = tvals, pvals = pvals)
+}
+
+obs_temp_stats <- pointwise_temp_stats(meta_scaled$temp)
+# Global effect-strength statistic: mean absolute pointwise t-value for temperature.
+obs_global_stat <- mean(abs(obs_temp_stats$tvals), na.rm = TRUE)
+
+n_perm_global <- 199
+set.seed(202503)
+perm_global_stats <- replicate(n_perm_global, {
+  perm_temp <- sample(meta_scaled$temp)
+  perm_stats <- pointwise_temp_stats(perm_temp)
+  mean(abs(perm_stats$tvals), na.rm = TRUE)
+})
+
+global_p_value <- mean(perm_global_stats >= obs_global_stat, na.rm = TRUE)
+
+global_test_tbl <- tibble::tibble(
+  statistic = "Mean absolute pointwise t(temp)",
+  observed = obs_global_stat,
+  n_perm = n_perm_global,
+  p_value = global_p_value
+)
+
+obs_temp_tbl <- tibble::tibble(
+  t_norm = grid,
+  t_value = obs_temp_stats$tvals,
+  p_value = obs_temp_stats$pvals,
+  p_value_adj = p.adjust(obs_temp_stats$pvals, method = "BH")
+)
+
+sig_idx <- which(obs_temp_tbl$p_value_adj < 0.05 & is.finite(obs_temp_tbl$p_value_adj))
+sig_windows_tbl <- if (length(sig_idx) == 0) {
+  tibble::tibble(window = integer(0), start_t = numeric(0), end_t = numeric(0), length_t = numeric(0))
+} else {
+  blocks <- split(sig_idx, cumsum(c(1, diff(sig_idx) != 1)))
+  purrr::imap_dfr(blocks, function(idx, k) {
+    tibble::tibble(
+      window = as.integer(k),
+      start_t = grid[min(idx)],
+      end_t = grid[max(idx)],
+      length_t = grid[max(idx)] - grid[min(idx)]
+    )
+  })
+}
+
+global_test_tbl
+```
+The key metric is the permutation `p_value`: small values indicate that the observed temperature signal over time is unlikely under random label assignment.
+
+```{r global-functional-test-plot}
+ggplot(obs_temp_tbl, aes(t_norm, t_value)) +
+  geom_hline(yintercept = 0, linetype = 2, color = "gray45") +
+  geom_line(color = "#1D4E89", linewidth = 0.9) +
+  labs(
+    title = "Pointwise Temperature t-Statistic",
+    subtitle = "Selected function-on-scalar model",
+    x = "Normalized time",
+    y = "t-statistic for temperature"
+  ) +
+  theme_minimal(base_size = 12)
+```
+Larger absolute `t` values indicate stronger local temperature association; sustained departures from zero imply persistent effect windows.
+
+```{r significant-windows}
+sig_windows_tbl
+```
+Function-on-scalar models, BH-adjusted pointwise ANOVA, and the global permutation test all indicate a persistent positive temperature association with HR, strongest in mid-to-late segments of the run. This gives coherent FDA evidence, while TDA is positioned as a complementary geometric check rather than a replacement.
+
+
+## 6. Topological Analysis of Running Dynamics
+
+This section follows a standard TDA workflow: embedding, persistence computation, feature extraction, and statistical/predictive validation.
+
+**Topological construction used here**
+
+For each run \(i\), a standardized HR series \(z_i(\cdot)\) is embedded in \(\mathbb R^3\) with lag \(\tau\):
+\[
+v_{i,j} = \big(z_i(t_j), z_i(t_{j+\tau}), z_i(t_{j+2\tau})\big).
+\]
+This produces a point cloud \(X_i=\{v_{i,j}\}_{j=1}^{m_i}\).
+
+Given scale \(\epsilon\), a simplicial complex \(K_\epsilon(X_i)\) (Alpha or Vietoris-Rips) is built and homology groups \(H_q(K_\epsilon)\), \(q\in\{0,1\}\), are computed across a filtration \(\epsilon_1<\cdots<\epsilon_L\). Each topological feature has birth-death pair \((b,d)\) and persistence \(\ell=d-b\).
+
+Features used downstream are finite-dimensional summaries of persistence diagrams:
+\[
+P^{\text{tot}}_q=\sum_{r\in D_q}(d_r-b_r), \qquad
+P^{\max}_q=\max_{r\in D_q}(d_r-b_r), \qquad
+N_q=|D_q|.
+\]
+
+Diagram separation is compared by bottleneck/Wasserstein distances; for example
+\[
+d_B(D_1,D_2)=\inf_{\gamma}\sup_{u\in D_1}\|u-\gamma(u)\|_\infty.
+\]
+
+where:
+- \(z_i(t)\): standardized HR signal for run \(i\).
+- \(\tau\): embedding delay (lag).
+- \(v_{i,j}\): embedded point \(j\) for run \(i\) in 3D delay space.
+- \(X_i\): point cloud of run \(i\) in delay-embedding space.
+- \(\epsilon\): filtration scale (radius/threshold).
+- \(K_\epsilon(X_i)\): simplicial complex built at scale \(\epsilon\).
+- \(H_0, H_1\): homology groups (connected components and loops).
+- \(D_q\): persistence diagram in homology dimension \(q\).
+- \(b,d\): birth and death scales of one topological feature; \(\ell=d-b\): persistence.
+- \(P_q^{\text{tot}}, P_q^{\max}, N_q\): total persistence, max persistence, and feature count in dimension \(q\).
+- \(d_B(D_1,D_2)\): bottleneck distance between diagrams.
+- \(\gamma\): matching map between diagram points; \(\|\cdot\|_\infty\): max-norm.
+
+```{r tda-parameters}
+# Section-level tuning constants for TDA experiments.
+tda_embed_dim <- 3
+tda_acf_threshold <- 0.70
+tda_n_sub_grid <- c(20, 30)
+tda_seed_grid <- 1:3
+tda_max_points_group <- 400
+tda_rips_quantile <- 0.40
+
+tibble::tibble(
+  embed_dim = tda_embed_dim,
+  acf_threshold_for_tau = tda_acf_threshold,
+  n_sub_grid = paste(tda_n_sub_grid, collapse = ", "),
+  seed_grid = paste(tda_seed_grid, collapse = ", "),
+  max_points_group = tda_max_points_group,
+  rips_maxscale_quantile = tda_rips_quantile
+)
+```
+TDA tuning is fixed to a compact, reproducible setup: 3D delay embedding, ACF threshold 0.7 for \(\tau\), subsampling `n_sub = 20, 30`, seeds `1-3`, group-cloud cap 400, and Rips scale based on the 40th distance quantile.
+
+### 6.1  Delay-embedded point clouds
+
+```{r build-point-clouds}
+acf_probe <- acf(scale(rowMeans(hr_eval, na.rm = TRUE)), lag.max = 8, plot = FALSE)$acf
+acf_lags <- as.numeric(acf_probe)[-1]
+tau_default <- which(acf_lags < tda_acf_threshold)[1]
+if (is.na(tau_default)) tau_default <- 2
+embed_dim <- tda_embed_dim
+
+build_delay_cloud <- function(series, tau = 2, embed_dim = 3, n_sub = 50) {
+  x <- as.numeric(scale(series))
+  n <- length(x)
+  max_start <- n - (embed_dim - 1) * tau
+  if (max_start < 8) return(NULL)
+  idx <- seq_len(max_start)
+  cloud <- sapply(0:(embed_dim - 1), function(k) x[idx + k * tau])
+  cloud <- as.matrix(cloud)
+  cloud <- cloud[stats::complete.cases(cloud), , drop = FALSE]
+  if (nrow(cloud) > n_sub) {
+    keep <- unique(round(seq(1, nrow(cloud), length.out = n_sub)))
+    cloud <- cloud[keep, , drop = FALSE]
+  }
+  cloud
+}
+
+run_clouds <- purrr::map(seq_along(hr_ids), ~ build_delay_cloud(
+  series = hr_eval[, .x],
+  tau = tau_default,
+  embed_dim = embed_dim,
+  n_sub = max(tda_n_sub_grid)
+))
+names(run_clouds) <- hr_ids
+
+cloud_size_tbl <- tibble::tibble(
+  id = hr_ids,
+  n_points = purrr::map_int(run_clouds, ~ if (is.null(.x)) 0 else nrow(.x))
+) %>%
+  left_join(meta_fda %>% dplyr::select(id, temp_bin, temperature_2m_c), by = "id")
+
+cloud_size_tbl %>%
+  summarise(
+    tau = tau_default,
+    embed_dim = embed_dim,
+    acf_threshold = tda_acf_threshold,
+    runs_with_cloud = sum(n_points > 0),
+    median_points = median(n_points[n_points > 0], na.rm = TRUE)
+  )
+```
+
+Delay embedding with an ACF-driven lag (`tau`) and `embed_dim = 3` produces valid point clouds for most runs. This preserves broad cohort coverage and supports temperature-group persistence comparisons without heavy sample attrition.
+
+
+
+### 6.2 TDA experiment (group diagrams)
+
+I compare Alpha and Vietoris-Rips complexes across subsampling and random-seed settings, then retain the configuration that balances contrast and stability.
+
+
+```{r sec tda-experiment}
+ids_low <- cloud_size_tbl %>%
+  filter(temp_bin == "Low", n_points > 0) %>%
+  pull(id)
+ids_high <- cloud_size_tbl %>%
+  filter(temp_bin == "High", n_points > 0) %>%
+  pull(id)
+
+build_group_cloud <- function(ids_group, n_sub_per_run = 30, max_points = tda_max_points_group) {
+  pieces <- purrr::map(ids_group, function(id) {
+    cloud <- run_clouds[[id]]
+    if (is.null(cloud) || nrow(cloud) < 8) return(NULL)
+    keep <- unique(round(seq(1, nrow(cloud), length.out = min(n_sub_per_run, nrow(cloud)))))
+    cloud[keep, , drop = FALSE]
+  })
+  pieces <- pieces[!purrr::map_lgl(pieces, is.null)]
+  if (length(pieces) == 0) return(NULL)
+  out <- do.call(rbind, pieces)
+  if (nrow(out) > max_points) {
+    out <- out[sample(seq_len(nrow(out)), max_points), , drop = FALSE]
+  }
+  out
+}
+
+compute_diag_pair <- function(method, n_sub, seed) {
+  set.seed(seed)
+  cloud_low <- build_group_cloud(ids_low, n_sub_per_run = n_sub, max_points = tda_max_points_group)
+  cloud_high <- build_group_cloud(ids_high, n_sub_per_run = n_sub, max_points = tda_max_points_group)
+  if (is.null(cloud_low) || is.null(cloud_high)) return(NULL)
+
+  if (method == "alpha") {
+    diag_low <- alphaShapeDiag(X = cloud_low, maxdimension = 2, library = "GUDHI", printProgress = FALSE)
+    diag_high <- alphaShapeDiag(X = cloud_high, maxdimension = 2, library = "GUDHI", printProgress = FALSE)
+  } else {
+    combined <- rbind(cloud_low, cloud_high)
+    sidx <- sample(seq_len(nrow(combined)), size = min(250, nrow(combined)))
+    maxscale <- as.numeric(quantile(dist(combined[sidx, , drop = FALSE]), tda_rips_quantile, na.rm = TRUE))
+    diag_low <- ripsDiag(X = cloud_low, maxdimension = 1, maxscale = maxscale, library = "GUDHI", printProgress = FALSE)
+    diag_high <- ripsDiag(X = cloud_high, maxdimension = 1, maxscale = maxscale, library = "GUDHI", printProgress = FALSE)
+  }
+
+  list(diag_low = diag_low, diag_high = diag_high)
+}
+
+tda_method_grid <- tidyr::crossing(
+  method = c("alpha", "rips"),
+  n_sub = tda_n_sub_grid,
+  seed = tda_seed_grid
+)
+
+tda_experiment <- purrr::pmap_dfr(
+  list(tda_method_grid$method, tda_method_grid$n_sub, tda_method_grid$seed),
+  function(method, n_sub, seed) {
+    res <- tryCatch(compute_diag_pair(method, n_sub, seed), error = function(e) NULL)
+    if (is.null(res)) {
+      return(tibble::tibble(
+        method = method, n_sub = n_sub, seed = seed,
+        n_h1_low = NA_real_, n_h1_high = NA_real_,
+        bottleneck_h1 = NA_real_, wasserstein_h1 = NA_real_
+      ))
+    }
+
+    d0_low <- extract_dim(res$diag_low, dim_keep = 0)
+    d0_high <- extract_dim(res$diag_high, dim_keep = 0)
+    d1_low <- extract_dim(res$diag_low, dim_keep = 1)
+    d1_high <- extract_dim(res$diag_high, dim_keep = 1)
+
+    bott <- if (!is.null(d1_low) && !is.null(d1_high)) bottleneck(d1_low, d1_high) else NA_real_
+    wass <- if (!is.null(d1_low) && !is.null(d1_high)) {
+      tryCatch(wasserstein(d1_low, d1_high, p = 2, dimension = 1), error = function(e) NA_real_)
+    } else {
+      NA_real_
+    }
+
+    tibble::tibble(
+      method = method,
+      n_sub = n_sub,
+      seed = seed,
+      n_h0_low = ifelse(is.null(d0_low), 0, nrow(d0_low)),
+      n_h0_high = ifelse(is.null(d0_high), 0, nrow(d0_high)),
+      n_h1_low = ifelse(is.null(d1_low), 0, nrow(d1_low)),
+      n_h1_high = ifelse(is.null(d1_high), 0, nrow(d1_high)),
+      bottleneck_h1 = bott,
+      wasserstein_h1 = wass
+    )
+  }
+)
+
+tda_summary <- tda_experiment %>%
+  group_by(method, n_sub) %>%
+  summarise(
+    mean_bottleneck = mean(bottleneck_h1, na.rm = TRUE),
+    sd_bottleneck = sd(bottleneck_h1, na.rm = TRUE),
+    mean_wasserstein = mean(wasserstein_h1, na.rm = TRUE),
+    sd_wasserstein = sd(wasserstein_h1, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  # Bias-variance compromise: prefer stable configs (low SD) with strong separation (high mean).
+  arrange(sd_bottleneck, desc(mean_bottleneck))
+
+tda_summary
+```
+The TDA experiment compares Alpha and Rips complexes across subsampling and seed settings, revealing a clear stability-contrast trade-off. Rips separates Low versus High temperature more strongly, while Alpha is slightly more stable, so I keep the best compromise as the default configuration for feature extraction.
+
+
+```{r tda-plot}
+tda_summary %>%
+  mutate(config = paste0(method, " | n_sub=", n_sub)) %>%
+  ggplot(aes(reorder(config, mean_bottleneck), mean_bottleneck, fill = method)) +
+  geom_col(width = 0.65, alpha = 0.9) +
+  geom_errorbar(aes(ymin = pmax(mean_bottleneck - sd_bottleneck, 0), ymax = mean_bottleneck + sd_bottleneck), width = 0.2) +
+  coord_flip() +
+  labs(
+    title = "TDA Method Stability Comparison",
+    subtitle = "Mean H1 bottleneck with SD error bars",
+    x = "Configuration",
+    y = "Bottleneck distance (H1)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+The plot confirms the same trade-off: stronger separation under Rips and tighter variability under Alpha.
+
+
+### 6.3 Topology vs temperature and prediction
+
+```{r persistence-and-features}
+tda_choice <- tda_summary %>%
+  filter(is.finite(mean_bottleneck)) %>%
+  arrange(sd_bottleneck, desc(mean_bottleneck)) %>%
+  slice(1)
+
+diag_pair_choice <- compute_diag_pair(method = tda_choice$method[[1]], n_sub = tda_choice$n_sub[[1]], seed = 1)
+cloud_low_choice <- build_group_cloud(ids_low, n_sub_per_run = tda_choice$n_sub[[1]], max_points = tda_max_points_group)
+cloud_high_choice <- build_group_cloud(ids_high, n_sub_per_run = tda_choice$n_sub[[1]], max_points = tda_max_points_group)
+
+if (!is.null(diag_pair_choice) && !is.null(cloud_low_choice) && !is.null(cloud_high_choice)) {
+  oldpar <- par(no.readonly = TRUE)
+  on.exit(par(oldpar))
+  par(mfrow = c(2, 2), mar = c(4, 4, 2, 1))
+
+  plot(cloud_low_choice[, 1], cloud_low_choice[, 2], pch = 16, cex = 0.45, col = rgb(30/255, 136/255, 229/255, 0.5),
+       xlab = "Embed dim 1", ylab = "Embed dim 2", main = "Low Temp: Delay Cloud")
+  plot(cloud_high_choice[, 1], cloud_high_choice[, 2], pch = 16, cex = 0.45, col = rgb(229/255, 57/255, 53/255, 0.5),
+       xlab = "Embed dim 1", ylab = "Embed dim 2", main = "High Temp: Delay Cloud")
+  plot(diag_pair_choice$diag_low$diagram, main = "Low Temp: Persistence Diagram")
+  plot(diag_pair_choice$diag_high$diagram, main = "High Temp: Persistence Diagram")
+}
+
+chosen_h1_low <- if (!is.null(diag_pair_choice)) extract_dim(diag_pair_choice$diag_low, dim_keep = 1) else NULL
+chosen_h1_high <- if (!is.null(diag_pair_choice)) extract_dim(diag_pair_choice$diag_high, dim_keep = 1) else NULL
+
+tda_pair_dist_tbl <- tibble::tibble(
+  method = tda_choice$method[[1]],
+  n_sub = tda_choice$n_sub[[1]],
+  bottleneck_h1 = if (!is.null(chosen_h1_low) && !is.null(chosen_h1_high)) bottleneck(chosen_h1_low, chosen_h1_high) else NA_real_,
+  wasserstein_h1 = if (!is.null(chosen_h1_low) && !is.null(chosen_h1_high)) {
+    tryCatch(wasserstein(chosen_h1_low, chosen_h1_high, p = 2, dimension = 1), error = function(e) NA_real_)
+  } else {
+    NA_real_
+  }
+)
+
+tda_pair_dist_tbl
+
+extract_topo_features <- function(diag_obj) {
+  d0 <- extract_dim(diag_obj, dim_keep = 0)
+  d1 <- extract_dim(diag_obj, dim_keep = 1)
+  life0 <- if (is.null(d0)) numeric(0) else pmax(d0[, 3] - d0[, 2], 0)
+  life1 <- if (is.null(d1)) numeric(0) else pmax(d1[, 3] - d1[, 2], 0)
+  # Remove near-zero lifetimes from degenerate diagrams.
+  life0 <- life0[life0 > 1e-10]
+  life1 <- life1[life1 > 1e-10]
+  tibble::tibble(
+    h0_count = length(life0),
+    h1_count = length(life1),
+    h0_total_persistence = sum(life0, na.rm = TRUE),
+    h1_total_persistence = sum(life1, na.rm = TRUE),
+    h0_max_persistence = ifelse(length(life0) > 0, max(life0, na.rm = TRUE), 0),
+    h1_max_persistence = ifelse(length(life1) > 0, max(life1, na.rm = TRUE), 0)
+  )
+}
+
+compute_run_diag <- function(cloud, method) {
+  if (is.null(cloud) || nrow(cloud) < 10) return(NULL)
+  if (method == "alpha") {
+    alphaShapeDiag(X = cloud, maxdimension = 2, library = "GUDHI", printProgress = FALSE)
+  } else {
+    sidx <- sample(seq_len(nrow(cloud)), size = min(100, nrow(cloud)))
+    maxscale <- as.numeric(quantile(dist(cloud[sidx, , drop = FALSE]), 0.40, na.rm = TRUE))
+    ripsDiag(X = cloud, maxdimension = 1, maxscale = maxscale, library = "GUDHI", printProgress = FALSE)
+  }
+}
+
+ids_tda_model <- cloud_size_tbl %>%
+  filter(n_points > 0) %>%
+  pull(id)
+
+set.seed(42)
+topo_features <- purrr::map_dfr(ids_tda_model, function(id) {
+  cloud <- run_clouds[[id]]
+  dg <- tryCatch(compute_run_diag(cloud, method = tda_choice$method[[1]]), error = function(e) NULL)
+  feats <- if (is.null(dg)) {
+    tibble::tibble(
+      h0_count = NA_real_, h1_count = NA_real_,
+      h0_total_persistence = NA_real_, h1_total_persistence = NA_real_,
+      h0_max_persistence = NA_real_, h1_max_persistence = NA_real_
+    )
+  } else {
+    extract_topo_features(dg)
+  }
+  bind_cols(tibble::tibble(id = id), feats)
+})
+
+topo_model_df <- topo_features %>%
+  left_join(scalar_df %>% dplyr::select(id, hr_drift), by = "id") %>%
+  left_join(meta_fda %>% dplyr::select(id, temp_bin, temp = temperature_2m_c), by = "id") %>%
+  left_join(fpca_scores %>% dplyr::select(id, hr_pc1, hr_pc2, hr_pc3), by = "id")
+
+topo_model_df %>%
+  ggplot(aes(temp_bin, h1_total_persistence, fill = temp_bin)) +
+  geom_boxplot(alpha = 0.8, outlier.alpha = 0.5, show.legend = FALSE) +
+  geom_jitter(width = 0.12, alpha = 0.25, size = 1.2, color = "#1B4965", show.legend = FALSE) +
+  scale_fill_manual(values = temp_bin_palette, drop = FALSE) +
+  labs(
+    title = "H1 Persistence by Temperature Bin",
+    subtitle = "H1 total persistence by temperature bin",
+    x = "Temperature bin",
+    y = "H1 total persistence"
+  ) +
+  theme_minimal(base_size = 12)
+```
+The cloud/diagram panel plus pairwise distances provides a compact geometric comparison before formal testing. `H1 total persistence` is generally higher in warmer bins, but overlap remains substantial.
+
+```{r topological-inference}
+topo_features_to_test <- c("h1_total_persistence", "h1_max_persistence", "h0_total_persistence")
+topo_inference_tbl <- purrr::map_dfr(topo_features_to_test, function(feat) {
+  dat <- topo_model_df %>% dplyr::select(temp_bin, all_of(feat)) %>% tidyr::drop_na()
+  names(dat)[2] <- "value"
+  if (nrow(dat) < 8 || dplyr::n_distinct(dat$temp_bin) < 2 || stats::sd(dat$value) == 0) {
+    return(tibble::tibble(feature = feat, test = "Kruskal-Wallis", p_value = NA_real_))
+  }
+  kw <- kruskal.test(value ~ temp_bin, data = dat)
+  tibble::tibble(feature = feat, test = "Kruskal-Wallis", p_value = kw$p.value)
+})
+
+obs_low_high <- topo_model_df %>%
+  filter(temp_bin %in% c("Low", "High")) %>%
+  dplyr::select(temp_bin, h1_total_persistence) %>%
+  tidyr::drop_na()
+
+n_perm_topo <- 399
+perm_p_low_high <- NA_real_
+obs_diff_low_high <- NA_real_
+if (nrow(obs_low_high) >= 10 && dplyr::n_distinct(obs_low_high$temp_bin) == 2) {
+  obs_diff_low_high <- with(obs_low_high, mean(h1_total_persistence[temp_bin == "High"]) - mean(h1_total_persistence[temp_bin == "Low"]))
+  perm_stats <- replicate(n_perm_topo, {
+    grp <- sample(obs_low_high$temp_bin)
+    mean(obs_low_high$h1_total_persistence[grp == "High"]) - mean(obs_low_high$h1_total_persistence[grp == "Low"])
+  })
+  perm_p_low_high <- mean(abs(perm_stats) >= abs(obs_diff_low_high), na.rm = TRUE)
+}
+
+topo_perm_tbl <- tibble::tibble(
+  contrast = "High - Low (H1 total persistence)",
+  observed_diff = obs_diff_low_high,
+  n_perm = n_perm_topo,
+  p_value = perm_p_low_high
+)
+
+topo_inference_tbl
+```
+Kruskal-Wallis tests are not significant for the tested topological summaries (`p > 0.05`), so aggregate persistence differences are suggestive rather than inferentially strong.
+
+```{r topological-inference-perm}
+topo_perm_tbl
+```
+The Low-vs-High permutation test is also not significant, so the observed H1 difference is compatible with random label variation.
+
+
+```{r predictive-augmentation}
+cv_rmse <- function(df, formula_obj, k = 5) {
+  dat <- df %>% tidyr::drop_na()
+  if (nrow(dat) < k * 2) return(NA_real_)
+  set.seed(42)
+  folds <- sample(rep(seq_len(k), length.out = nrow(dat)))
+  mse <- numeric(k)
+  for (f in seq_len(k)) {
+    train <- dat[folds != f, , drop = FALSE]
+    test <- dat[folds == f, , drop = FALSE]
+    fit <- lm(formula_obj, data = train)
+    pred <- predict(fit, newdata = test)
+    mse[f] <- mean((test$hr_drift - pred)^2, na.rm = TRUE)
+  }
+  sqrt(mean(mse, na.rm = TRUE))
+}
+
+formula_a <- hr_drift ~ temp + hr_pc1 + hr_pc2 + hr_pc3
+# formula_b augments the baseline functional model with topological features.
+formula_b <- hr_drift ~ temp + hr_pc1 + hr_pc2 + hr_pc3 + h1_total_persistence + h1_max_persistence + h0_total_persistence
+
+cv_compare <- tibble::tibble(
+  model = c("FDA-only", "FDA+TDA"),
+  rmse = c(
+    cv_rmse(topo_model_df, formula_a, k = 5),
+    cv_rmse(topo_model_df, formula_b, k = 5)
+  )
+) %>%
+  mutate(
+    delta_vs_fda = rmse - rmse[model == "FDA-only"]
+  )
+
+cv_compare
+```
+
+Section 6 compares group-level diagrams, topological feature inference, and FDA-versus-FDA+TDA prediction RMSE. Topology captures meaningful geometric structure, but inferential signals are weak and predictive lift is not observed in this sample, so FDA remains the primary predictive signal and TDA remains complementary evidence.
+
+
+```{r section7-key-metrics, include=FALSE}
+topo_kw_h1_p <- topo_inference_tbl %>%
+  filter(feature == "h1_total_persistence") %>%
+  pull(p_value)
+topo_kw_h1_p <- if (length(topo_kw_h1_p) >= 1) topo_kw_h1_p[[1]] else NA_real_
+
+tda_mean_bott_min <- if (any(is.finite(tda_summary$mean_bottleneck))) min(tda_summary$mean_bottleneck, na.rm = TRUE) else NA_real_
+tda_mean_bott_max <- if (any(is.finite(tda_summary$mean_bottleneck))) max(tda_summary$mean_bottleneck, na.rm = TRUE) else NA_real_
+tda_sd_bott_median <- if (any(is.finite(tda_summary$sd_bottleneck))) median(tda_summary$sd_bottleneck, na.rm = TRUE) else NA_real_
+
+cv_rmse_fda <- cv_compare$rmse[cv_compare$model == "FDA-only"][1]
+cv_rmse_fda_tda <- cv_compare$rmse[cv_compare$model == "FDA+TDA"][1]
+cv_delta_tda <- cv_compare$delta_vs_fda[cv_compare$model == "FDA+TDA"][1]
+```
+
+## 7. Results and Interpretation
+
+This section consolidates FDA and TDA outputs into direct answers to the research question and practical study limitations.
+
+This section integrates validated outputs from Sections 4-6, including functional summaries, regression tests, and topological diagnostics. Overall, FDA results consistently support a temperature-HR association, while TDA evidence is weaker and mostly descriptive, so final conclusions prioritize FDA and use TDA as complementary geometric context.
+
+### 7.1 Key findings
+
+1. **Research question (temperature effect): FDA provides consistent evidence.**  
+   The function-on-scalar analysis shows a strong and persistent temperature signal over normalized run time (selected model: `r choice_name`, pseudo-\(R^2\) `r fmt_num(freg_choice$pseudo_r2[[1]], 3)`, temperature significant-time share `r fmt_num(freg_choice$sig_share_temp[[1]], 3)`). Pointwise ANOVA with BH adjustment confirms broad time-localized differences (~`r fmt_num(fanova_summary$share_time_significant_adj[[1]], 3)` of time points significant), and the global permutation test supports a non-random effect (p = `r fmt_num(global_test_tbl$p_value[[1]], 3)` with `r global_test_tbl$n_perm[[1]]` permutations). Practically, hotter conditions are associated with systematically higher HR trajectories, especially in the main and late run segments.
+
+2. **FDA findings are internally coherent across complementary models.**  
+   Scalar-on-function, function-on-scalar, BH-adjusted pointwise ANOVA, and the global permutation test all indicate a consistent positive temperature association with HR dynamics.
+
+3. **TDA captures geometric structure, but temperature separation is weak in this dataset.**  
+   The selected persistence configuration (`r paste0(tda_choice$method[[1]], " | n_sub=", tda_choice$n_sub[[1]])`) is stable enough for comparison (mean bottleneck range `r fmt_num(tda_mean_bott_min, 4)` to `r fmt_num(tda_mean_bott_max, 4)`, median SD `r fmt_num(tda_sd_bott_median, 4)`). However, topological summaries do not show statistically strong temperature-group differences (for example, H1 total persistence Kruskal-Wallis p = `r fmt_num(topo_kw_h1_p, 3)`; Low-vs-High permutation p = `r fmt_num(topo_perm_tbl$p_value[[1]], 3)`).
+
+4. **Integrated predictive result: TDA does not improve HR-drift prediction here.**  
+   The FDA-only baseline outperforms FDA+TDA in CV RMSE (`r fmt_num(cv_rmse_fda, 3)` vs `r fmt_num(cv_rmse_fda_tda, 3)`, delta `r fmt_num(cv_delta_tda, 3)` for FDA+TDA). In this sample, FDA carries the main predictive signal, while current topological features add limited incremental value.
+
+### 7.2 Limitations
+
+1. **Single-subject scope and moderate sample size.**  
+   Results are internally coherent for this single runner, but external validity is limited. Multi-runner replication is needed before making broader claims.
+
+2. **Observational confounding remains possible.**  
+   Even with load and weather covariates, unmeasured factors (fatigue, hydration, sleep, route surface, pacing strategy) may partially explain HR dynamics.
+
+3. **Weather granularity is session-level, not microclimate-level.**  
+   Meteorological matching may miss within-run local variation, which can attenuate or blur estimated weather effects.
+
+4. **TDA feature engineering may be conservative for this signal.**  
+   Delay embedding and persistence summaries were intentionally simple and stable; richer representations (landscape/image features, trajectory-specific embeddings, larger point clouds) may recover additional discriminatory information.
+
+5. **Pointwise inference across time raises multiplicity concerns.**  
+   Pointwise ANOVA and other pointwise tests were triangulated with a global permutation statistic, but formal simultaneous inference bands would further strengthen inferential rigor.
+

@@ -1,0 +1,9 @@
+model,runs,bpm_per_degree,low,high,low_nw,high_nw
+Temperature only,133,0.385,0.242,0.529,0.231,0.539
+"Same speed, distance and climb",133,0.606,0.497,0.715,0.506,0.706
++ time of day,133,0.582,0.431,0.734,0.406,0.758
++ date,133,0.45,0.331,0.57,0.328,0.573
++ place (Asia or Europe),133,0.018,-0.197,0.234,-0.19,0.226
++ month,133,-0.108,-0.415,0.198,-0.398,0.182
+Only runs in Europe,68,-0.01,-0.26,0.239,,
+Only runs in Asia,65,0.164,-0.327,0.655,,
